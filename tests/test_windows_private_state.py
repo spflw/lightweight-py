@@ -14,11 +14,25 @@ from freehand import provider_config, session, session_switch, snapshots
 from freehand.runtime import auth, private_state
 
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="requires real Windows filesystem/DACLs")
+def test_trusted_system_ownership_only_applies_to_the_known_folder_anchor():
+    # Synthetic identities test the owner policy on every host; all tests
+    # below still exercise the real Windows filesystem and DACLs.
+    user = private_state._known_sid(5, 21, 100, 200, 300, 1000)
+    other = private_state._known_sid(5, 21, 100, 200, 300, 1001)
+    system = private_state._known_sid(5, 18)
+    administrators = private_state._known_sid(5, 32, 544)
+    for anchor in (False, True):
+        assert private_state._allowed_owner(user, user, anchor=anchor)
+        assert not private_state._allowed_owner(other, user, anchor=anchor)
+        assert not private_state._allowed_owner(private_state._known_sid(3, 4), user, anchor=anchor)
+        for infrastructure in (system, administrators):
+            assert private_state._allowed_owner(infrastructure, user, anchor=anchor) is anchor
 
 
 @pytest.fixture
 def isolated_windows_home(monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("requires real Windows filesystem/DACLs")
     anchor = private_state.windows_local_app_data()
     with tempfile.TemporaryDirectory(prefix="freehand-state-fixture-", dir=anchor) as temporary:
         root = Path(temporary)

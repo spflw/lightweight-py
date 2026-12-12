@@ -98,6 +98,18 @@ def _known_sid(authority: int, *subauthorities: int) -> bytes:
     )
 
 
+_SYSTEM_SID = _known_sid(5, 18)
+_ADMINISTRATORS_SID = _known_sid(5, 32, 544)
+_OWNER_RIGHTS_SID = _known_sid(3, 4)
+
+
+def _allowed_owner(owner: bytes, user: bytes, *, anchor: bool) -> bool:
+    # Only the OS-resolved Known Folder is shared infrastructure. Every app
+    # directory and state file, even one in a private tree, still needs the
+    # actual user's SID, not an elevated token's default owner group.
+    return owner == user or (anchor and owner in {_SYSTEM_SID, _ADMINISTRATORS_SID})
+
+
 @lru_cache(maxsize=1)
 def _user_sid() -> bytes:
     api = _api()
@@ -127,9 +139,13 @@ def _check_handle(handle: int, *, anchor: bool = False) -> None:
         raise ctypes.WinError(result)
     try:
         user = _user_sid()
-        if _sid(owner.value) != user or not dacl:
+        if not dacl:
+            raise PrivateStateError("The Windows state path has no verifiable access rules.")
+        if not _allowed_owner(_sid(owner.value), user, anchor=anchor):
+            if anchor:
+                raise PrivateStateError("Windows LocalAppData has an unexpected owner.")
             raise PrivateStateError("The Windows state path is not private to the current user.")
-        trusted = {user, _known_sid(5, 18), _known_sid(5, 32, 544), _known_sid(3, 4)}
+        trusted = {user, _SYSTEM_SID, _ADMINISTRATORS_SID, _OWNER_RIGHTS_SID}
         size = _AclSize()
         if not api.acl(dacl, ctypes.byref(size), ctypes.sizeof(size), 2) or not 1 <= size.aces <= 1024:
             raise PrivateStateError("Could not verify Windows state access rules.")

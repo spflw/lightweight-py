@@ -1,0 +1,163 @@
+# Run only on a fresh, GitHub-hosted Windows x64 VM. Not for workstation or self-hosted use.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Venv,
+    [Parameter(Mandatory)][string]$Bash
+)
+$ErrorActionPreference = 'Stop'
+$WarningPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+    $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or -not [Environment]::Is64BitProcess) {
+    Write-Output 'Windows standard-user probe: host-not-eligible'
+    exit 1
+}
+
+# These fixed result labels are the only probe messages that can reach the job log.
+$childResults = @{
+    '0'  = 'verified-token-private-state-locks-job-tree-and-offline-cli'
+    '40' = 'identity-check'
+    '41' = 'environment-isolation'
+    '42' = 'private-state-tests'
+    '43' = 'file-lock-tests'
+    '44' = 'job-tree-tests'
+    '45' = 'offline-cli-bash-resume-console'
+}
+$stage = 'bootstrap'
+$success = $false
+$cleanupProblem = $false
+$user = $null
+$password = $null
+$child = $null
+$madeRoot = $false
+
+function Restrict-Folder([string]$Path, [string]$Grant) {
+    & $icacls $Path '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' $Grant 2>$null |
+        Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'ACL setup failed.' }
+}
+
+try {
+    $nonce = [Guid]::NewGuid().ToString('N')
+    $name = 'fhprobe' + $nonce.Substring(0, 10)
+    $root = Join-Path ([IO.Path]::GetPathRoot($env:SystemRoot)) ("FreeHandProbe-" + $nonce)
+    $source = Join-Path $root 'input'
+    $scratch = Join-Path $root 'scratch'
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    if (Test-Path -LiteralPath $root) { throw 'Probe path already exists.' }
+
+    $stage = 'create-disposable-account'
+    $bytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+    try {
+        # Password exists only for this account and is never passed via arguments or files.
+        $password = ConvertTo-SecureString (([Convert]::ToBase64String($bytes)) + '!9FreeHand') -AsPlainText -Force
+    } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+    $options = @{Name=$name; Password=$password; AccountExpires=(Get-Date).AddHours(1);
+                 Description='Disposable offline FreeHand CI probe'}
+    try { $user = New-LocalUser @options } finally { $options.Clear() }
+    $sid = $user.SID.Value
+    $usersGroup = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    if (-not (Get-LocalGroupMember -SID $usersGroup | Where-Object { $_.SID -eq $user.SID })) {
+        Add-LocalGroupMember -SID $usersGroup -Member $user
+    }
+
+    $stage = 'prepare-read-only-input'
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $madeRoot = $true
+    Restrict-Folder $root ("*" + $sid + ":(OI)(CI)RX")
+    New-Item -ItemType Directory -Path $source, $scratch | Out-Null
+    Restrict-Folder $scratch ("*" + $sid + ":(OI)(CI)M")
+    $probeVenv = Join-Path $source 'venv'
+    New-Item -ItemType Directory -Path $probeVenv | Out-Null
+    foreach ($namePart in @('pyvenv.cfg', 'Scripts', 'Lib')) {
+        Copy-Item -LiteralPath (Join-Path $Venv $namePart) -Destination $probeVenv -Recurse
+    }
+    foreach ($file in @('windows_standard_probe.py', 'windows_smoke.py', 'windows_console_smoke.py')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $source
+    }
+    $fixtureTests = Join-Path (Split-Path $PSScriptRoot -Parent) 'tests'
+    $copiedTests = Join-Path $source 'tests'
+    New-Item -ItemType Directory -Path $copiedTests | Out-Null
+    foreach ($file in @('test_windows_private_state.py', 'test_filelocks.py', 'test_windows_job_runtime.py')) {
+        Copy-Item -LiteralPath (Join-Path $fixtureTests $file) -Destination $copiedTests
+    }
+
+    $stage = 'launch-unprivileged-profile'
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $probeVenv 'Scripts\python.exe'
+    $start.WorkingDirectory = $scratch
+    $start.UseShellExecute = $false
+    $start.LoadUserProfile = $true
+    $start.UserName = $name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $password
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.Environment.Clear()
+    foreach ($key in @('SystemRoot', 'SystemDrive', 'WINDIR', 'ComSpec', 'ProgramFiles',
+                       'ProgramFiles(x86)', 'ProgramW6432', 'PATHEXT', 'PROCESSOR_ARCHITECTURE')) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($value) { $start.Environment[$key] = $value }
+    }
+    $start.Environment['PATH'] = Join-Path $env:SystemRoot 'System32'
+    $start.Environment['TEMP'] = $scratch
+    $start.Environment['TMP'] = $scratch
+    $start.Environment['NO_PROXY'] = '127.0.0.1,localhost'
+    $start.Environment['PYTHONUTF8'] = '1'
+    foreach ($arg in @('-I', '-B', (Join-Path $source 'windows_standard_probe.py'), $sid, $Bash)) {
+        $start.ArgumentList.Add($arg)
+    }
+    $child = [System.Diagnostics.Process]::Start($start)
+
+    $stage = 'bounded-child-run'
+    # Drain both pipes without storing or printing raw stdout/stderr. Buffers and waits are fixed.
+    $outTask = $child.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null, 4096)
+    $errTask = $child.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null, 4096)
+    if (-not $child.WaitForExit(360000)) { throw 'Child timed out.' }
+    $stage = 'bounded-output-drain'
+    if (-not $outTask.Wait(5000) -or -not $errTask.Wait(5000)) { throw 'Output drain incomplete.' }
+    $code = [string]$child.ExitCode
+    $stage = 'unexpected-child-result'
+    if ($childResults.ContainsKey($code)) { $stage = $childResults[$code] }
+    $success = $code -ceq '0'
+} catch {
+    # Never echo exception objects: they can contain disposable account, profile or machine paths.
+    $success = $false
+} finally {
+    try {
+        if ($child) {
+            try {
+                if (-not $child.HasExited) {
+                    $child.Kill($true)
+                    if (-not $child.WaitForExit(15000)) { $cleanupProblem = $true }
+                }
+            } finally { $child.Dispose() }
+        }
+        if ($user) {
+            $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($user.SID.Value)'"
+            if ($profile -and -not $profile.Special -and -not $profile.Loaded) {
+                Remove-CimInstance -InputObject $profile
+            }
+        }
+    } catch { $cleanupProblem = $true }
+
+    try {
+        if ($user) { Remove-LocalUser -SID $user.SID }
+    } catch { $cleanupProblem = $true }
+
+    try {
+        if ($password) { $password.Dispose() }
+        # Do not recurse into user-writable trees as the elevated account. The hosted VM is discarded.
+        if ($madeRoot -and (Test-Path -LiteralPath $source)) {
+            Remove-Item -LiteralPath $source -Force -Recurse
+        }
+    } catch { $cleanupProblem = $true }
+}
+
+if ($cleanupProblem) { Write-Output 'Windows standard-user probe: disposable-cleanup-failed' }
+if (-not $success -or $cleanupProblem) {
+    Write-Output ('Windows standard-user probe failed: ' + $stage)
+    exit 1
+}
+Write-Output ('Windows standard-user probe passed: ' + $stage)
+exit 0

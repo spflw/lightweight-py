@@ -1,6 +1,15 @@
 name: Build Python Lightweight for Windows x64
 "on":
   workflow_dispatch:
+    inputs:
+      probe:
+        description: Native hosted Windows check (manual; never uploads an installer)
+        required: true
+        default: standard-user-source
+        type: choice
+        options:
+          - standard-user-source
+          - administrator-diagnostic
 
 permissions:
   contents: read
@@ -27,6 +36,7 @@ jobs:
           require-checksums: true
           enable-cache: false
       - name: Gate native runtime, build and test install/uninstall
+        if: inputs.probe == 'administrator-diagnostic'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -42,5 +52,18 @@ jobs:
           & $runner -B -m pytest -q -p no:cacheprovider tests/test_filelocks.py tests/test_windows_private_state.py tests/test_windows_job_runtime.py tests/test_windows_cli_guard.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $runner -B scripts/build_windows_x64.py --bash $bash --nsis $nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run the offline source client as a disposable standard user
+        if: inputs.probe == 'standard-user-source'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP 'lightweight-standard-venv'
+          $env:UV_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'lightweight-standard-uv'
+          $python = Join-Path $env:pythonLocation 'python.exe'
+          $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          uv --no-config sync --locked --no-default-groups --extra dev --no-editable --python $python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & '.\scripts\run_windows_standard_user.ps1' -Venv $env:UV_PROJECT_ENVIRONMENT -Bash $bash
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Diagnostic only. Do not upload artifacts or publish a release from this workflow.
