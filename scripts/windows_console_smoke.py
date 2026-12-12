@@ -8,6 +8,9 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+from typing import Callable
+
+from windows_smoke import SmokeStage
 
 from freehand.runtime import win_job
 
@@ -16,7 +19,13 @@ class _COORD(ctypes.Structure):
     _fields_ = [("columns", ctypes.c_int16), ("rows", ctypes.c_int16)]
 
 
-def exercise(command: list[str], env: dict[str, str], cwd: Path) -> None:
+def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
+             diagnostic: Callable[[SmokeStage], None] | None = None) -> None:
+    def phase(stage: SmokeStage) -> None:
+        if diagnostic is not None:
+            diagnostic(stage)
+
+    phase(SmokeStage.CONPTY_LAUNCH)
     if os.name != "nt":
         raise OSError("ConPTY acceptance requires native Windows; it is not simulated.")
     import msvcrt
@@ -103,13 +112,17 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path) -> None:
             k.CloseHandle(pi.thread)
             pi.thread = None
 
+            phase(SmokeStage.CONPTY_PROMPT)
             wait_text(receive, "Ask anything", 0)
+            phase(SmokeStage.CONPTY_MODELS)
             before = len(output)
             os.write(write_in, b"/models\r")
             wait_text(receive, "Alt+D set default for new chats", before)
             before = len(output)
+            phase(SmokeStage.CONPTY_DISMISS)
             os.write(write_in, b"\x1b")
             wait_text(receive, "Ask anything", before)
+            phase(SmokeStage.CONPTY_EXIT)
             os.write(write_in, b"\x04")
             limit = time.monotonic() + 10
             while child.poll() is None and time.monotonic() < limit:
@@ -154,4 +167,5 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path) -> None:
                         pump(receive)
                     done.wait(.01)
                 if not done.is_set():
+                    phase(SmokeStage.CONPTY_CLOSE)
                     raise RuntimeError("Could not finish draining and closing the Windows pseudoconsole.")

@@ -47,13 +47,19 @@ def main() -> int:
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=100)
         except Exception:
             return result
+    result = SOURCE_CLI
     try:
         sys.path.insert(0, str(root))
-        from windows_smoke import smoke
+        from windows_smoke import SmokeStage, smoke
+
+        def step(stage: SmokeStage) -> None:
+            nonlocal result
+            result = int(stage)
+
         smoke([sys.executable, "-I", "-B", "-m", "freehand"], EDITION,
-              importlib.metadata.version("freehand-ai"), Path(bash))
+              importlib.metadata.version("freehand-ai"), Path(bash), diagnostic=step)
     except Exception:
-        return SOURCE_CLI
+        return result
     return 0
 
 

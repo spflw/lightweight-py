@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
 import json
 import os
 import subprocess
@@ -9,12 +10,53 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Callable
 
 TOKEN = "freehand-build-smoke"
 FIRST = "First response ✓"
 SECOND = "Resumed response ✓"
 MODEL = "freehand-offline-smoke"
+
+
+class SmokeStage(IntEnum):
+    SANDBOX = 60
+    VERSION = 61
+    HELP = 62
+    DOCTOR = 63
+    NATIVE_PREREQUISITES = 64
+    CALLBACK_LISTENER = 65
+    FIXTURE_SETTINGS = 66
+    CONNECTION_LIST = 67
+    MODEL_START = 68
+    CALLBACK_ROUTE = 69
+    CALLBACK_CREDENTIAL = 70
+    CALLBACK_BODY = 71
+    CALLBACK_MODEL = 72
+    CALLBACK_COUNT = 73
+    CALLBACK_IO = 74
+    GIT_BASH = 75
+    FIRST_REPLY = 76
+    SESSION_RECORD = 77
+    RESUME = 78
+    CONPTY_LAUNCH = 79
+    CONPTY_PROMPT = 80
+    CONPTY_MODELS = 81
+    CONPTY_DISMISS = 82
+    CONPTY_EXIT = 83
+    CONPTY_CLOSE = 84
+    TOOL_SCHEMA = 85
+    TOOL_RECEIPT = 86
+
+
+class CallbackFault(RuntimeError):
+    def __init__(self, stage: SmokeStage):
+        self.stage = stage
+        super().__init__(stage.name.lower())
+
+
+def callback_require(condition: bool, stage: SmokeStage) -> None:
+    if not condition:
+        raise CallbackFault(stage)
 
 
 def require(condition: bool, message: str) -> None:
@@ -38,7 +80,7 @@ class FakeResponses(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), Handler)
         self.requests: list[dict] = []
-        self.failure: str | None = None
+        self.failure: SmokeStage | None = None
 
     @property
     def endpoint(self) -> str:
@@ -52,20 +94,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
-        self.server.failure = "Unexpected discovery request while a model is pinned"
+        self.server.failure = SmokeStage.CALLBACK_ROUTE
         self.send_error(404)
 
     def do_POST(self) -> None:
         try:
-            require(self.path == "/v1/responses", "The request used the wrong route")
-            require(self.headers.get("Authorization") is None, "A request carried a credential")
+            callback_require(self.path == "/v1/responses", SmokeStage.CALLBACK_ROUTE)
+            callback_require(self.headers.get("Authorization") is None, SmokeStage.CALLBACK_CREDENTIAL)
             size = int(self.headers["Content-Length"])
-            require(0 < size < 2_000_000, "Invalid smoke request size")
+            callback_require(0 < size < 2_000_000, SmokeStage.CALLBACK_BODY)
             body = json.loads(self.rfile.read(size))
-            require(body.get("model") == MODEL, "Wrong model")
+            callback_require(isinstance(body, dict), SmokeStage.CALLBACK_BODY)
+            callback_require(body.get("model") == MODEL, SmokeStage.CALLBACK_MODEL)
             self.server.requests.append(body)
             i = len(self.server.requests)
-            require(i < 4, "Unexpected model request")
+            callback_require(i < 4, SmokeStage.CALLBACK_COUNT)
             item = call_tool() if i == 1 else say(FIRST if i == 2 else SECOND)
             response = {"id": f"smoke_{i}", "status": "completed", "model": MODEL, "output": [item],
                         "usage": {"input_tokens": 10, "output_tokens": 5}}
@@ -83,9 +126,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
-        except (KeyError, ValueError, RuntimeError) as exc:
-            self.server.failure = f"{type(exc).__name__}: {exc}"
+        except CallbackFault as exc:
+            self.server.failure = exc.stage
             self.send_error(400)
+        except (KeyError, TypeError, ValueError):
+            self.server.failure = SmokeStage.CALLBACK_BODY
+            self.send_error(400)
+        except OSError:
+            self.server.failure = SmokeStage.CALLBACK_IO
 
 
 def isolated_env(root: Path, bash: Path) -> dict[str, str]:
@@ -109,7 +157,13 @@ def isolated_env(root: Path, bash: Path) -> dict[str, str]:
             "PYTHONUTF8": "1", "PYINSTALLER_RESET_ENVIRONMENT": "1"}
 
 
-def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
+def smoke(command: list[str], edition: str, version: str, bash: Path, *,
+          diagnostic: Callable[[SmokeStage], None] | None = None) -> None:
+    def phase(stage: SmokeStage) -> None:
+        if diagnostic is not None:
+            diagnostic(stage)
+
+    phase(SmokeStage.SANDBOX)
     local = None
     if os.name == "nt":
         from freehand.runtime.private_state import windows_local_app_data
@@ -130,16 +184,25 @@ def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
                                    + (result.stderr.strip() or result.stdout.strip())[:4000])
             return result.stdout
 
+        phase(SmokeStage.VERSION)
         require(run("--version").strip() == f"{edition} {version}", "Wrong version or edition")
+        phase(SmokeStage.HELP)
         require(edition in run("--help"), "The intended CLI help did not load")
         if os.name == "nt":
-            require("native Windows" in run("doctor"), "Native Windows diagnostic did not run")
+            phase(SmokeStage.DOCTOR)
+            doctor = run("doctor")
+            require("native Windows" in doctor, "Native Windows diagnostic did not run")
+            phase(SmokeStage.NATIVE_PREREQUISITES)
+            require("Git for Windows executables and Windows Job allocation found." in doctor,
+                    "Native Git Bash, Git or Job prerequisites are unavailable")
         require(not home.exists(), "A startup diagnostic wrote to the application home")
 
+        phase(SmokeStage.CALLBACK_LISTENER)
         with FakeResponses() as upstream:
             service = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
             service.start()
             try:
+                phase(SmokeStage.FIXTURE_SETTINGS)
                 home.mkdir(mode=0o700)
                 (home / "providers.toml").write_text(
                     f'[providers.offline]\nname = "Offline packaging smoke"\nprovider = "openai-responses"\n'
@@ -150,7 +213,13 @@ def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
                     "max_turns": 6, "network_recover": False, "status_line": False, "session_titles": "off",
                     "projects": {str(work.resolve()): "untrusted"},
                     "compaction": {"enabled": False}}), encoding="utf-8")
+                phase(SmokeStage.CONNECTION_LIST)
                 require("toml-offline" in run("connections", "list"), "The isolated connection did not load")
+
+                def callback_failure() -> None:
+                    if upstream.failure is not None:
+                        phase(upstream.failure)
+                        raise RuntimeError("The fixed loopback contract did not complete")
 
                 def turn(*args: str, text: str) -> list[dict]:
                     rows = [json.loads(line) for line in run(*args, "-p", "-", "--json", input_text=text).splitlines()]
@@ -158,30 +227,57 @@ def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
                     require(rows[-1].get("type") == "result", "Missing terminal JSON result")
                     return rows
 
-                rows = turn("--connection", "toml-offline", text="Offline fixture: run the fixed shell canary.")
-                require(rows[-1].get("status") == "done" and rows[-1].get("summary") == FIRST,
-                        "First model reply did not complete")
+                phase(SmokeStage.MODEL_START)
+                try:
+                    rows = turn("--connection", "toml-offline", text="Offline fixture: run the fixed shell canary.")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    if upstream.failure is not None:
+                        phase(upstream.failure)
+                    elif len(upstream.requests) == 1:
+                        phase(SmokeStage.GIT_BASH)  # First model callback arrived; no tool continuation followed.
+                    elif upstream.requests:
+                        phase(SmokeStage.FIRST_REPLY)
+                    raise
+                callback_failure()
+                phase(SmokeStage.CALLBACK_COUNT)
+                require(bool(upstream.requests), "The first turn did not reach the offline callback")
+                phase(SmokeStage.GIT_BASH)
                 require(any(row.get("type") == "tool_end" and row.get("name") == "bash" and row.get("ok") is True
                             and TOKEN in row.get("result", "") for row in rows), "Bash canary was not executed")
+                phase(SmokeStage.FIRST_REPLY)
+                require(rows[-1].get("status") == "done" and rows[-1].get("summary") == FIRST,
+                        "First model reply did not complete")
+                phase(SmokeStage.SESSION_RECORD)
                 active = Path(rows[0]["path"]).resolve()
                 require(active.is_relative_to(home.resolve()), "Session escaped the isolated home")
                 cfg = json.loads((active / "config.json").read_text(encoding="utf-8"))
                 require(cfg["harness_mode"] == edition, "The session used the other edition")
-                resumed = turn("--resume", rows[0]["id"], text="Offline fixture: continue the same session.")
+                phase(SmokeStage.RESUME)
+                try:
+                    resumed = turn("--resume", rows[0]["id"], text="Offline fixture: continue the same session.")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    if upstream.failure is not None:
+                        phase(upstream.failure)
+                    raise
+                callback_failure()
                 require(resumed[0].get("resumed") is True and resumed[0]["id"] == rows[0]["id"],
                         "Did not resume the intended session")
                 require(resumed[-1].get("status") == "replied" and resumed[-1].get("summary") == SECOND,
                         "The resumed turn did not complete")
                 if os.name == "nt":
+                    phase(SmokeStage.CONPTY_LAUNCH)
                     from windows_console_smoke import exercise
-                    exercise([*command, "--connection", "toml-offline"], env, work)
-                require(upstream.failure is None and len(upstream.requests) == 3,
-                        upstream.failure or "Wrong count of local model requests")
+                    exercise([*command, "--connection", "toml-offline"], env, work, diagnostic=phase)
+                callback_failure()
+                phase(SmokeStage.CALLBACK_COUNT)
+                require(len(upstream.requests) == 3, "Wrong count of local model requests")
+                phase(SmokeStage.TOOL_SCHEMA)
                 tool_names = {tool["name"] for tool in upstream.requests[0]["tools"]}
                 expected = {"bash"}
                 if edition == "lightweight":
                     expected |= {"read", "write", "edit", "find", "grep", "view_image"}
                 require(tool_names == expected, "The request did not use this edition's tools")
+                phase(SmokeStage.TOOL_RECEIPT)
                 require(any(it.get("type") == "function_call_output" and TOKEN in (it.get("output") or "")
                             for it in upstream.requests[1]["input"]), "Tool result not returned to the local provider")
             finally:
