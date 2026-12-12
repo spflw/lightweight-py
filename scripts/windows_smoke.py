@@ -1,0 +1,172 @@
+"""Windows CLI acceptance gate. Never connects to a real provider or uses an existing home."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+TOKEN = "freehand-build-smoke"
+FIRST = "First response ✓"
+SECOND = "Resumed response ✓"
+MODEL = "freehand-offline-smoke"
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def call_tool() -> dict:
+    return {"type": "function_call", "status": "completed", "call_id": "smoke_bash", "name": "bash",
+            "arguments": json.dumps({"command": f"printf '%s\\n' {TOKEN}", "description": "Check the local shell"})}
+
+
+def say(text: str) -> dict:
+    return {"type": "message", "status": "completed", "role": "assistant", "content": [
+        {"type": "output_text", "text": text, "annotations": []}]}
+
+
+class FakeResponses(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.requests: list[dict] = []
+        self.failure: str | None = None
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.server_port}/v1"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: FakeResponses
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        self.server.failure = "Unexpected discovery request while a model is pinned"
+        self.send_error(404)
+
+    def do_POST(self) -> None:
+        try:
+            require(self.path == "/v1/responses", "The request used the wrong route")
+            require(self.headers.get("Authorization") is None, "A request carried a credential")
+            size = int(self.headers["Content-Length"])
+            require(0 < size < 2_000_000, "Invalid smoke request size")
+            body = json.loads(self.rfile.read(size))
+            require(body.get("model") == MODEL, "Wrong model")
+            self.server.requests.append(body)
+            i = len(self.server.requests)
+            require(i < 4, "Unexpected model request")
+            item = call_tool() if i == 1 else say(FIRST if i == 2 else SECOND)
+            response = {"id": f"smoke_{i}", "status": "completed", "model": MODEL, "output": [item],
+                        "usage": {"input_tokens": 10, "output_tokens": 5}}
+            if body.get("stream"):
+                events = [{"type": "response.output_item.done", "output_index": 0, "item": item},
+                          {"type": "response.completed", "response": {**response, "output": []}}]
+                if i > 1:
+                    events.insert(0, {"type": "response.output_text.delta", "delta": item["content"][0]["text"]})
+                mime = "text/event-stream"
+                raw = b"".join(b"data: " + json.dumps(event).encode("ascii") + b"\n\n" for event in events)
+            else:
+                mime, raw = "application/json", json.dumps(response).encode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (KeyError, ValueError, RuntimeError) as exc:
+            self.server.failure = f"{type(exc).__name__}: {exc}"
+            self.send_error(400)
+
+
+def isolated_env(root: Path, bash: Path) -> dict[str, str]:
+    # Preserve only OS plumbing. Do not copy tokens, proxy settings, config or tools from the caller.
+    names = ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "WINDIR", "PROCESSOR_ARCHITECTURE",
+             "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "NUMBER_OF_PROCESSORS")
+    env = {k: os.environ[k] for k in names if k in os.environ}
+    system_bin = str(Path(env.get("SystemRoot", r"C:\Windows")) / "System32") if os.name == "nt" else "/usr/bin:/bin"
+    temp, profile = root / "temp", root / "profile"
+    temp.mkdir()
+    profile.mkdir()
+    return {**env, "PATH": os.pathsep.join((str(bash.parent), system_bin)), "HOME": str(profile),
+            "USERPROFILE": str(profile), "APPDATA": str(profile), "LOCALAPPDATA": str(profile), "TEMP": str(temp),
+            "TMP": str(temp), "TMPDIR": str(temp), "FREEHAND_HOME": str(root / "smoke-home"),
+            "FREEHAND_BASH": str(bash), "NO_PROXY": "127.0.0.1,localhost",
+            "PYTHONUTF8": "1", "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+
+
+def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
+    with TemporaryDirectory(prefix="freehand-smoke-") as temp:
+        sandbox = Path(temp)
+        work = sandbox / "fresh workspace"
+        work.mkdir()
+        env = isolated_env(sandbox, bash)
+        home = Path(env["FREEHAND_HOME"])
+
+        def run(*args: str, input_text: str | None = None) -> str:
+            result = subprocess.run([*command, *args], input=input_text, env=env, cwd=work, capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace", timeout=45, check=False)
+            if result.returncode:
+                raise RuntimeError(f"{edition} {' '.join(args)} exited {result.returncode}:\n"
+                                   + (result.stderr.strip() or result.stdout.strip())[:4000])
+            return result.stdout
+
+        require(run("--version").strip() == f"{edition} {version}", "Wrong version or edition")
+        require(edition in run("--help"), "The intended CLI help did not load")
+        require(not home.exists(), "--version or --help wrote to the application home")
+
+        with FakeResponses() as upstream:
+            service = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+            service.start()
+            try:
+                home.mkdir(mode=0o700)
+                (home / "providers.toml").write_text(
+                    f'[providers.offline]\nname = "Offline packaging smoke"\nprovider = "openai-responses"\n'
+                    f'api_base = "{upstream.endpoint}"\nauth = "none"\nmodel = "{MODEL}"\n', encoding="utf-8")
+                (home / "config.json").write_text(json.dumps({
+                    "request_max_retries": 0, "stream_max_retries": 0, "stream_idle_timeout_ms": 5000,
+                    "max_turns": 6, "network_recover": False, "status_line": False, "session_titles": "off",
+                    "compaction": {"enabled": False}}), encoding="utf-8")
+                require("toml-offline" in run("connections", "list"), "The isolated connection did not load")
+
+                def turn(*args: str, text: str) -> list[dict]:
+                    rows = [json.loads(line) for line in run(*args, "-p", "-", "--json", input_text=text).splitlines()]
+                    require(rows and rows[0].get("type") == "session", "Missing session event")
+                    require(rows[-1].get("type") == "result", "Missing terminal JSON result")
+                    return rows
+
+                rows = turn("--connection", "toml-offline", text="Offline fixture: run the fixed shell canary.")
+                require(rows[-1].get("status") == "done" and rows[-1].get("summary") == FIRST,
+                        "First model reply did not complete")
+                require(any(row.get("type") == "tool_end" and row.get("name") == "bash" and row.get("ok") is True
+                            and TOKEN in row.get("result", "") for row in rows), "Bash canary was not executed")
+                active = Path(rows[0]["path"]).resolve()
+                require(active.is_relative_to(home.resolve()), "Session escaped the isolated home")
+                cfg = json.loads((active / "config.json").read_text(encoding="utf-8"))
+                require(cfg["harness_mode"] == edition, "The session used the other edition")
+                resumed = turn("--resume", rows[0]["id"], text="Offline fixture: continue the same session.")
+                require(resumed[0].get("resumed") is True and resumed[0]["id"] == rows[0]["id"],
+                        "Did not resume the intended session")
+                require(resumed[-1].get("status") == "replied" and resumed[-1].get("summary") == SECOND,
+                        "The resumed turn did not complete")
+                require(upstream.failure is None and len(upstream.requests) == 3,
+                        upstream.failure or "Wrong count of local model requests")
+                tool_names = {tool["name"] for tool in upstream.requests[0]["tools"]}
+                expected = {"bash"}
+                if edition == "lightweight":
+                    expected |= {"read", "write", "edit", "find", "grep", "view_image"}
+                require(tool_names == expected, "The request did not use this edition's tools")
+                require(any(it.get("type") == "function_call_output" and TOKEN in (it.get("output") or "")
+                            for it in upstream.requests[1]["input"]), "Tool result not returned to the local provider")
+            finally:
+                upstream.shutdown()
+                service.join(5)

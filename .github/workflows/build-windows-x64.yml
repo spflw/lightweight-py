@@ -1,0 +1,51 @@
+name: Build Python Lightweight for Windows x64
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      UV_NO_ENV_FILE: '1'
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+          check-latest: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.12'
+          require-checksums: true
+          enable-cache: false
+      - name: Gate native runtime and build the console application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:RUNNER_TEMP 'lightweight-build-venv'
+          $env:UV_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'lightweight-uv'
+          $env:PYINSTALLER_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'lightweight-pyinstaller'
+          $python = Join-Path $env:pythonLocation 'python.exe'
+          $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          uv --no-config sync --locked --no-default-groups --group windows-build --extra dev --no-editable --python $python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runner = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts\python.exe'
+          & $runner -B -m pytest -q -p no:cacheprovider tests/test_filelocks.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $runner -B scripts/build_windows_x64.py --bash $bash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Attach the verified build to the run (no release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lightweight-python-windows-x64
+          path: dist/windows-x64/
+          if-no-files-found: error
+          retention-days: 7
