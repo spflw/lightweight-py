@@ -29,9 +29,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:
-    from . import filelocks as fcntl
+    from . import filelocks as fcntl, private_state
 except ImportError:  # standalone runtime
     import filelocks as fcntl
+    import private_state
 
 try:
     from .. import __version__ as _version
@@ -82,6 +83,8 @@ def home() -> Path:
     tightened the first time this process uses it."""
     name = edition()
     override = os.environ.get(f"{name.upper()}_HOME") if name else None
+    if os.name == "nt":
+        return private_state.windows_home(name or "freehand", override or os.environ.get("FREEHAND_HOME"))
     path = Path(override or os.environ.get("FREEHAND_HOME") or (Path.home() / f".{name or 'freehand'}")).expanduser()
     key = str(path)
     if key not in _PRIVATE_HOMES:
@@ -147,9 +150,23 @@ class Store:
         self.root = Path(root) if root else home()
         self.path = self.root / "auth.json"
 
+    def _read_text(self, path: Path) -> str:
+        if os.name == "nt":
+            private_state.require_private(path, directory=False)
+        with path.open(encoding="utf-8") as file:
+            if os.name == "nt":
+                private_state.require_private_open(path, file.fileno())
+            return file.read()
+
+    def _ensure_home(self) -> None:
+        if os.name == "nt":
+            private_state.create_private_directory(self.root)
+        else:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
     def load(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self._read_text(self.path))
         except FileNotFoundError:
             data = {}
         except ValueError:
@@ -168,14 +185,17 @@ class Store:
         return data
 
     def _write_private(self, path: Path, text: str) -> None:
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._ensure_home()
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
+            if os.name == "nt":
+                private_state.durable_replace(Path(tmp), path)
+            else:
+                os.replace(tmp, path)
         finally:
             Path(tmp).unlink(missing_ok=True)
 
@@ -186,7 +206,7 @@ class Store:
         """Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in."""
         path = self.root / "host_id"
         try:
-            value = path.read_text(encoding="utf-8").strip()
+            value = self._read_text(path).strip()
             if value.startswith("urn:uuid:"):
                 return value
         except FileNotFoundError:
@@ -230,8 +250,16 @@ class Store:
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
         """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.root / "auth.lock", "a") as f:
+        self._ensure_home()
+        path = self.root / "auth.lock"
+        if os.name == "nt":
+            try:
+                private_state.require_private(path, directory=False)
+            except FileNotFoundError:
+                pass
+        with open(path, "a+") as f:
+            if os.name == "nt":
+                private_state.require_private_open(path, f.fileno())
             if fcntl:
                 fcntl.flock(f, fcntl.LOCK_EX)
             try:

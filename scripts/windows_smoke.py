@@ -94,23 +94,33 @@ def isolated_env(root: Path, bash: Path) -> dict[str, str]:
              "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "NUMBER_OF_PROCESSORS")
     env = {k: os.environ[k] for k in names if k in os.environ}
     system_bin = str(Path(env.get("SystemRoot", r"C:\Windows")) / "System32") if os.name == "nt" else "/usr/bin:/bin"
+    paths = [str(bash.parent)]
+    if os.name == "nt":
+        paths.append(str(bash.parent.parent / "cmd"))
+    paths.append(system_bin)
     temp, profile = root / "temp", root / "profile"
     temp.mkdir()
     profile.mkdir()
-    return {**env, "PATH": os.pathsep.join((str(bash.parent), system_bin)), "HOME": str(profile),
-            "USERPROFILE": str(profile), "APPDATA": str(profile), "LOCALAPPDATA": str(profile), "TEMP": str(temp),
+    return {**env, "PATH": os.pathsep.join(paths), "HOME": str(profile),
+            "USERPROFILE": str(profile), "APPDATA": str(profile),
+            "LOCALAPPDATA": str(root.parent if os.name == "nt" else profile), "TEMP": str(temp),
             "TMP": str(temp), "TMPDIR": str(temp), "FREEHAND_HOME": str(root / "smoke-home"),
             "FREEHAND_BASH": str(bash), "NO_PROXY": "127.0.0.1,localhost",
             "PYTHONUTF8": "1", "PYINSTALLER_RESET_ENVIRONMENT": "1"}
 
 
 def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
-    with TemporaryDirectory(prefix="freehand-smoke-") as temp:
+    local = None
+    if os.name == "nt":
+        from freehand.runtime.private_state import windows_local_app_data
+        local = windows_local_app_data()
+    with TemporaryDirectory(prefix="freehand-smoke-", dir=local) as temp:
         sandbox = Path(temp)
         work = sandbox / "fresh workspace"
         work.mkdir()
         env = isolated_env(sandbox, bash)
         home = Path(env["FREEHAND_HOME"])
+        env[f"{edition.upper()}_HOME"] = str(home)
 
         def run(*args: str, input_text: str | None = None) -> str:
             result = subprocess.run([*command, *args], input=input_text, env=env, cwd=work, capture_output=True,
@@ -122,7 +132,9 @@ def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
 
         require(run("--version").strip() == f"{edition} {version}", "Wrong version or edition")
         require(edition in run("--help"), "The intended CLI help did not load")
-        require(not home.exists(), "--version or --help wrote to the application home")
+        if os.name == "nt":
+            require("native Windows" in run("doctor"), "Native Windows diagnostic did not run")
+        require(not home.exists(), "A startup diagnostic wrote to the application home")
 
         with FakeResponses() as upstream:
             service = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
@@ -131,10 +143,12 @@ def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
                 home.mkdir(mode=0o700)
                 (home / "providers.toml").write_text(
                     f'[providers.offline]\nname = "Offline packaging smoke"\nprovider = "openai-responses"\n'
-                    f'api_base = "{upstream.endpoint}"\nauth = "none"\nmodel = "{MODEL}"\n', encoding="utf-8")
+                    f'api_base = "{upstream.endpoint}"\nauth = "none"\nmodel = "{MODEL}"\nmodels = ["{MODEL}"]\n',
+                    encoding="utf-8")
                 (home / "config.json").write_text(json.dumps({
                     "request_max_retries": 0, "stream_max_retries": 0, "stream_idle_timeout_ms": 5000,
                     "max_turns": 6, "network_recover": False, "status_line": False, "session_titles": "off",
+                    "projects": {str(work.resolve()): "untrusted"},
                     "compaction": {"enabled": False}}), encoding="utf-8")
                 require("toml-offline" in run("connections", "list"), "The isolated connection did not load")
 
@@ -158,6 +172,9 @@ def smoke(command: list[str], edition: str, version: str, bash: Path) -> None:
                         "Did not resume the intended session")
                 require(resumed[-1].get("status") == "replied" and resumed[-1].get("summary") == SECOND,
                         "The resumed turn did not complete")
+                if os.name == "nt":
+                    from windows_console_smoke import exercise
+                    exercise([*command, "--connection", "toml-offline"], env, work)
                 require(upstream.failure is None and len(upstream.requests) == 3,
                         upstream.failure or "Wrong count of local model requests")
                 tool_names = {tool["name"] for tool in upstream.requests[0]["tools"]}

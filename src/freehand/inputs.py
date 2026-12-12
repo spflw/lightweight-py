@@ -14,8 +14,9 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
+from freehand.runtime import capture
 from freehand.runtime.agent import image_part, truncate_middle
-from freehand.session import GIT
+from freehand.session import git_command
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build",
              ".tox", ".next", "target"}
@@ -89,7 +90,7 @@ class FileIndex:
     def _scan(self) -> list[str]:
         try:
             # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
-            out = subprocess.run([*GIT, "ls-files", "-z", "-co", "--exclude-standard"],
+            out = subprocess.run([*git_command(), "ls-files", "-z", "-co", "--exclude-standard"],
                                  cwd=self.root, capture_output=True, text=True, timeout=5)
             if out.returncode == 0:
                 return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
@@ -255,6 +256,28 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
+    if os.name == "nt":
+        native = capture.win_backend()
+        proc = native.spawn([native.bash_executable(), "--noprofile", "--norc", "-p", "-c", command], cwd=cwd)
+        class Live(capture.Log):
+            def append(self, chunk: bytes) -> None:
+                super().append(chunk)
+                if output is not None:
+                    output.append(chunk)
+                    del output[:-200]
+        retained = Live()
+        def begin() -> None:
+            if started:
+                started(proc)
+        # collect() owns pipe/job cleanup even when the start callback cancels.
+        once = False
+        def notify_started() -> None:
+            nonlocal once
+            if not once:
+                once = True
+                begin()
+        rc, _ = capture.collect(proc, retained, float("inf"), notify_started)
+        return rc, truncate_middle(retained.finish().decode("utf-8", "replace"), max_chars, None)
     proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     if started:
@@ -282,6 +305,12 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 
 def stop_shell(proc: Any) -> None:
+    if os.name == "nt":
+        try:
+            capture.stop_tree(proc)
+        except OSError:
+            pass
+        return
     import signal
     try:
         os.killpg(proc.pid, signal.SIGTERM)

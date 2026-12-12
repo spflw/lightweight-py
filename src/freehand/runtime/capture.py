@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import os
 import selectors
 import signal
@@ -16,6 +17,22 @@ def kill_group(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+def win_backend():
+    """Keep the POSIX/standalone harness free of Win32 dependencies."""
+    try:
+        from . import win_job
+    except ImportError:
+        import win_job
+    return win_job
+
+
+def stop_tree(process) -> None:
+    if os.name == "nt":
+        process.kill()  # A Windows command is always a pre-assigned Win32 Job.
+    else:
+        kill_group(process.pid)
 
 
 class Log:
@@ -63,6 +80,8 @@ class Log:
 def collect(process, log: Log, timeout: float, check_cancel: Callable[[], None],
             stderr: Log | None = None) -> tuple[int, bool]:
     """Read continuously, then allow a brief drain even if descendants keep output open."""
+    if os.name == "nt":
+        return _collect_windows(process, log, timeout, check_cancel, stderr)
     streams = [(process.stdout, log)]
     if stderr is not None:
         streams.append((process.stderr, stderr))
@@ -111,3 +130,56 @@ def collect(process, log: Log, timeout: float, check_cancel: Callable[[], None],
         for pipe, _ in streams:
             if pipe is not None:
                 pipe.close()
+
+
+def _collect_windows(process, log: Log, timeout: float, check_cancel: Callable[[], None],
+                     stderr: Log | None) -> tuple[int, bool]:
+    # Windows selectors cannot wait on anonymous pipes. Peek before reading;
+    # the parent is the only reader, so os.read of available bytes won't block.
+    peek = win_backend().pending_bytes
+    streams = [(process.stdout, log)]
+    if stderr is not None:
+        streams.append((process.stderr, stderr))
+    live = {pipe: sink for pipe, sink in streams if pipe is not None}
+    deadline = time.monotonic() + timeout
+    stopped = None
+    expired = False
+    try:
+        while True:
+            check_cancel()
+            now = time.monotonic()
+            code = process.poll()
+            if code is None and now >= deadline:
+                expired = True
+                stop_tree(process)
+                code = process.wait(5)
+            if code is not None and stopped is None:
+                stopped = now
+            moved = False
+            for pipe, sink in list(live.items()):
+                available = peek(pipe)
+                if available is None:
+                    del live[pipe]
+                elif available:
+                    chunk = os.read(pipe.fileno(), min(available, 32 * 1024))
+                    if chunk:
+                        sink.append(chunk)
+                        moved = True
+                    else:
+                        del live[pipe]
+            if code is not None and (not live or now - stopped >= 0.1):
+                return code, expired
+            if not moved:
+                time.sleep(0.02)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            stop_tree(process)
+        raise
+    finally:
+        # Kill-on-close applies even if the primary shell exited with live
+        # detached children, or if an exception interrupted output collection.
+        process.close_job()
+        for pipe, _ in streams:
+            if pipe is not None:
+                pipe.close()
+        process.close()

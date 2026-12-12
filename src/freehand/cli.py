@@ -387,6 +387,9 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
     settings, gw = session.load_settings(), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
+    if name == providers.COPILOT and sys.platform == "win32":
+        print("The Copilot bridge is not enabled in the native Windows build.", file=sys.stderr)
+        return 2
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -1355,9 +1358,18 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 if not target.exists() and repo.stat().st_mtime < cutoff:
                     remove(repo, f"snapshots/{repo.name} (missing workdir)")
                     continue
-            if not dry and shutil.which("git") and (repo / "HEAD").exists():
-                subprocess.run(["git", f"--git-dir={repo}", "gc", "--auto", "--quiet"],
-                               capture_output=True, timeout=60)
+            if not dry and (repo / "HEAD").exists():
+                try:
+                    if os.name == "nt":
+                        from freehand.runtime.win_job import git_executable
+                        git_bin = git_executable()
+                    else:
+                        git_bin = shutil.which("git")
+                except OSError:
+                    git_bin = None
+                if git_bin:
+                    subprocess.run([git_bin, f"--git-dir={repo}", "gc", "--auto", "--quiet"],
+                                   capture_output=True, timeout=60)
     # 5. Rotated web.log.*
     for old_log in sorted(home.glob("web.log.*")):
         remove(old_log, old_log.name)
@@ -1397,12 +1409,12 @@ def main_darkmode(argv: list[str] | None = None) -> int:
 
 def windows_stdio() -> None:
     """A console manages its own Unicode; redirected diagnostic streams use predictable UTF-8."""
-    for name in ("stdout", "stderr"):
+    for name in ("stdin", "stdout", "stderr"):
         stream = getattr(sys, name, None)
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None and not stream.isatty():
             try:
-                reconfigure(encoding="utf-8", errors="backslashreplace")
+                reconfigure(encoding="utf-8", errors="strict" if name == "stdin" else "backslashreplace")
             except (OSError, ValueError):
                 pass
 
@@ -1413,11 +1425,55 @@ def windows_doctor(prog: str) -> int:
 
     found = shutil.which("wsl.exe") is not None
     print(f"{prog} {__version__} doctor (native Windows, {struct.calcsize('P') * 8}-bit Python)")
-    print("Native support in this build: --help, --version, and this offline diagnostic only.")
+    if os.name == "nt" and _windows_supported_host():
+        from freehand.runtime import win_job
+        print("Native CLI requires authenticated private Windows storage; model turns also require Git Bash and a Job.")
+        try:
+            win_job.bash_executable()
+            win_job.git_executable()
+            win_job.check_job()
+        except OSError as exc:
+            print(f"Tool prerequisites: {exc}")
+        else:
+            print("Git for Windows executables and Windows Job allocation found. No commands were run.")
+        print("Web/desktop, ACP and MCP are not enabled in the native Windows build.")
+    else:
+        print("Native support in this host: --help, --version, and this offline diagnostic only.")
     print("WSL launcher: " + ("found; Linux distro not checked." if found else "not found on PATH."))
     print("No settings, credentials, or providers were accessed.")
     print(WSL_GUIDANCE)
     return 0
+
+
+def _windows_supported_host() -> bool:
+    import struct
+    return (os.name == "nt" and sys.version_info >= (3, 13) and struct.calcsize("P") == 8
+            and sys.getwindowsversion().build >= 17763)
+
+
+def windows_preflight(args: argparse.Namespace) -> str | None:
+    if not _windows_supported_host():
+        return "Native Windows model/tool execution is not enabled in this build or on this host."
+    if args.command in ("web", "acp", "mcp", "check") or getattr(args, "service", None) == "copilot":
+        return "This command is not enabled in the native Windows build."
+    if args.command is None and args.task is None and not (
+            sys.stdin is not None and sys.stdin.isatty() and sys.stdout is not None and sys.stdout.isatty()):
+        return 'The interactive session needs a Windows console; use Windows Terminal or -p "<task>".'
+    if args.command is None:
+        from freehand.runtime import win_job
+        try:
+            win_job.bash_executable()
+            win_job.git_executable()
+            win_job.check_job()
+        except OSError as exc:
+            return str(exc)
+    from freehand.runtime import private_state
+    try:
+        auth.home()
+        private_state.windows_lock_root()
+    except (OSError, ValueError) as exc:
+        return f"A verified private Windows edition home and workspace lock directory are required: {exc}"
+    return None
 
 
 def main_edition(name: str, argv: list[str] | None) -> int:
@@ -1594,13 +1650,17 @@ def main(argv: list[str] | None = None, *, default_mode: str | None = None, prog
     rest, first = first_message(raw, commands)
     args = parse(parser, rest)
     if windows:
-        # Argparse handles --help/--version first. Nothing below this branch should
-        # open a Windows edition home or start an unverified terminal/process group.
+        # Argparse handles --help/--version first; the diagnostic also never opens an edition home.
         if args.command == "doctor":
             return windows_doctor(prog)
-        print("Native Windows model/tool execution is not enabled in this build.\n" + WSL_GUIDANCE,
-              file=sys.stderr)
-        return 2
+        if args.command == "update":
+            return cmd_update(args)  # local instructions only, no settings or network access
+        issue = windows_preflight(args)
+        if issue:
+            print(issue + "\n" + WSL_GUIDANCE, file=sys.stderr)
+            if args.task is not None and args.json and _windows_supported_host():
+                print(json.dumps({"type": "result", "status": "error", "summary": issue}), flush=True)
+            return 2
     if default_mode and any(mode and mode != default_mode
                             for mode in (args.harness_mode, getattr(args, "web_mode", None))):
         parser.error(f"{prog} uses {default_mode}. Launch the other edition to use its mode.")

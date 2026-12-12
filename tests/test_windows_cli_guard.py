@@ -12,6 +12,7 @@ from freehand import cli
 @pytest.mark.parametrize("wrapper", [cli.main_darkmode, cli.main_lightweight])
 def test_windows_info_and_blocked_model_never_open_the_edition_home(monkeypatch, capsys, wrapper):
     monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "_windows_supported_host", lambda: False)
     monkeypatch.setattr(cli.auth, "home", lambda: pytest.fail("must not access settings or credentials"))
     monkeypatch.setattr(cli.shutil, "which", lambda candidate: None)
     name = wrapper.__name__.removeprefix("main_")
@@ -28,6 +29,23 @@ def test_windows_info_and_blocked_model_never_open_the_edition_home(monkeypatch,
         assert wrapper(argv) == 2
         captured = capsys.readouterr()
         assert not captured.out and "not enabled in this build" in captured.err and "WSL2" in captured.err
+
+
+def test_windows_tool_preflight_refuses_missing_containment_before_state(monkeypatch):
+    from argparse import Namespace
+    from freehand.runtime import win_job
+
+    monkeypatch.setattr(cli, "_windows_supported_host", lambda: True)
+    monkeypatch.setattr(win_job, "bash_executable", lambda: "a validated fixture path")
+    monkeypatch.setattr(win_job, "git_executable", lambda: "a validated fixture path")
+    monkeypatch.setattr(cli.auth, "home", lambda: pytest.fail("must not access state if containment failed"))
+
+    def no_job():
+        raise OSError("Could not bind a Windows Job.")
+
+    monkeypatch.setattr(win_job, "check_job", no_job)
+    assert cli.windows_preflight(Namespace(task="fixture", command=None)) == "Could not bind a Windows Job."
+    assert "not enabled" in cli.windows_preflight(Namespace(task=None, command="acp"))
 
 
 def test_windows_redirected_diagnostic_output_is_utf8(monkeypatch):

@@ -167,7 +167,14 @@ def _read_json_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        if os.name == "nt":
+            from freehand.runtime import private_state
+            private_state.require_private(path, directory=False)
+            with path.open(encoding="utf-8") as file:
+                private_state.require_private_open(path, file.fileno())
+                text = file.read()
+        else:
+            text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -1010,7 +1017,7 @@ def auto_title(d: Path, *, pinned_config: dict[str, Any] | None = None) -> str |
         return None
     cfg = (dict(pinned_config) if pinned_config is not None else
            json.loads((d / "config.json").read_text(encoding="utf-8")))
-    with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
+    with tempfile.TemporaryDirectory(prefix="freehand-title-", dir=auth.home() if os.name == "nt" else None) as td:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
@@ -1145,9 +1152,16 @@ def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
 GIT = ("git", "-c", "core.fsmonitor=false")
 
 
+def git_command() -> tuple[str, ...]:
+    if os.name == "nt":
+        from freehand.runtime.win_job import git_executable
+        return (git_executable(), *GIT[1:])
+    return GIT
+
+
 def git_root(cwd: Path) -> Path | None:
     try:
-        out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
+        out = subprocess.run([*git_command(), "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
                              timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None

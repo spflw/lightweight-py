@@ -1580,7 +1580,8 @@ class Interactive:
     def paste_image(self) -> str | None:
         data = inputs.clipboard_image()
         if not data:
-            self.flash("No image on the clipboard (Cmd+V pastes text)")
+            self.flash("Attach an image file with @ on Windows." if sys.platform == "win32" else
+                       "No image on the clipboard (Cmd+V pastes text)")
             return None
         token = self.add_image(data, "clipboard")
         return token + " " if token else None
@@ -1634,7 +1635,7 @@ class Interactive:
         """The welcome at the top of a clean page, then the resumed conversation if there is one."""
         if self.log is not None:
             pass                                   # the full screen starts empty
-        elif self.c.is_terminal:
+        elif self.c.is_terminal and sys.platform != "win32":
             # start on a clean page: clear the screen and the scrollback, so the shell
             # commands that came before are gone and the welcome sits at the top
             self.c.file.write("\x1b[2J\x1b[3J\x1b[H")
@@ -1713,7 +1714,8 @@ class Interactive:
 
     def run(self) -> int:
         from prompt_toolkit.patch_stdout import patch_stdout
-        if self.log is not None:
+        native_console = sys.platform == "win32"
+        if self.log is not None and not native_console:
             sys.stdout.write("\x1b[?1049h")    # the alternate screen, left once at the end
             sys.stdout.flush()
         self.banner()
@@ -1733,13 +1735,20 @@ class Interactive:
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
-                sys.stdout.write("\x1b[?1049l\x1b[?7h\x1b[?25h")
-                # the conversation stays in the terminal's scrollback, as other coding agents leave it: on the
-                # alternate screen it went with it, and nothing of the session was left to scroll back to or find
-                for line in self.log.lines[-SCROLLBACK_LINES:]:
-                    sys.stdout.write(tui.MARKS.sub("", line.rsplit("\r", 1)[-1]) + "\x1b[0m\n")
-                sys.stdout.flush()
-                Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
+                lines = [tui.MARKS.sub("", line.rsplit("\r", 1)[-1])
+                         for line in self.log.lines[-SCROLLBACK_LINES:]]
+                console = Console(highlight=False)
+                if native_console:
+                    # Win32 and Windows Terminal have different output adapters. Their public
+                    # methods restore mode safely even when raw ANSI is normally disabled.
+                    tui.restore_shell_screen(self.pt_output)
+                    console.print(Text.from_ansi("\n".join(lines)), soft_wrap=True)
+                else:
+                    sys.stdout.write("\x1b[?1049l\x1b[?7h\x1b[?25h")
+                    for line in lines:
+                        sys.stdout.write(line + "\x1b[0m\n")
+                    sys.stdout.flush()
+                console.print(Text(self.goodbye(), style="dim"), soft_wrap=True)
 
     def goodbye(self) -> str:
         """The line left in the terminal: what the session used, and how to come back to it."""
@@ -2627,10 +2636,15 @@ class Interactive:
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
             path = self.dir / "transcript.json"
             before = path.read_bytes() if path.exists() else b""
-            subprocess.call(shlex.split(editor) + [str(path)])
+            argv = (tui.windows_editor_argv(str(path)) if sys.platform == "win32" else
+                    shlex.split(editor) + [str(path)])
+            subprocess.call(argv)
             if self.log is not None:              # the editor may have left the alternate screen
-                sys.stdout.write("\x1b[?1049h")
-                sys.stdout.flush()
+                if sys.platform == "win32":
+                    tui.enter_app_screen(self.pt_output)
+                else:
+                    sys.stdout.write("\x1b[?1049h")
+                    sys.stdout.flush()
             if (path.read_bytes() if path.exists() else b"") == before:
                 self.say("The context is unchanged.", "dim")
             else:
@@ -2683,7 +2697,11 @@ class Interactive:
         elif cmd == "/logout":
             self.logout()
         elif cmd == "/mcp":
-            self.mcp(arg)
+            if sys.platform == "win32":
+                self.say("The MCP bridge is not enabled in this Windows build. Use Freehand inside WSL2 for MCP.",
+                         "warn")
+            else:
+                self.mcp(arg)
         elif cmd == "/diff":
             self.diff(arg)
         elif cmd == "/copy":
@@ -2702,8 +2720,9 @@ class Interactive:
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
-                ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server")]
+        if sys.platform != "win32":
+            rows.append(("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"))
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
@@ -2755,8 +2774,7 @@ class Interactive:
             self.say(words)
             # The link as one line of its own with nothing before it: copied from the screen, it still opens.
             self.c.print(Text(url, style="accent"), overflow="fold", crop=False)
-            if url and self.prompt is not None:
-                tui.copy_to_clipboard(url, self.prompt.app.output)
+            if url and self.prompt is not None and tui.copy_to_clipboard(url, self.prompt.app.output) is not False:
                 self.say("The link is on the clipboard too.", "dim")
             if hint:
                 self.say(hint, "warn")
@@ -3025,8 +3043,11 @@ class Interactive:
                 if pick is None:
                     return
             text, which = blocks[pick][1], f"code block from the {which}"
-        tui.copy_to_clipboard(text, self.prompt.app.output if self.prompt else self.pt_output)
-        self.say(f"Copied the model's {which} ({len(text):,} characters).", "ok")
+        copied = tui.copy_to_clipboard(text, self.prompt.app.output if self.prompt else self.pt_output)
+        if copied is False:
+            self.say("Could not access the Windows clipboard. Select the text to copy it in your terminal.", "warn")
+        else:
+            self.say(f"Copied the model's {which} ({len(text):,} characters).", "ok")
 
     def forget_inputs(self) -> None:
         self.images.clear()

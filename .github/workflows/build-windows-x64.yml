@@ -26,7 +26,7 @@ jobs:
           version: '0.13.12'
           require-checksums: true
           enable-cache: false
-      - name: Gate native runtime and build the console application
+      - name: Gate native runtime, build and test install/uninstall
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -34,18 +34,13 @@ jobs:
           $env:UV_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'lightweight-uv'
           $env:PYINSTALLER_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'lightweight-pyinstaller'
           $python = Join-Path $env:pythonLocation 'python.exe'
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
           uv --no-config sync --locked --no-default-groups --group windows-build --extra dev --no-editable --python $python
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runner = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts\python.exe'
-          & $runner -B -m pytest -q -p no:cacheprovider tests/test_filelocks.py
+          & $runner -B -m pytest -q -p no:cacheprovider tests/test_filelocks.py tests/test_windows_private_state.py tests/test_windows_job_runtime.py tests/test_windows_cli_guard.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $runner -B scripts/build_windows_x64.py --bash $bash
+          & $runner -B scripts/build_windows_x64.py --bash $bash --nsis $nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Attach the verified build to the run (no release)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: lightweight-python-windows-x64
-          path: dist/windows-x64/
-          if-no-files-found: error
-          retention-days: 7
+      # Diagnostic only. Do not upload artifacts or publish a release from this workflow.

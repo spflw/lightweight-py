@@ -37,4 +37,4 @@ The Linux app under WSL2 is not a native Windows build.
 ## Attribution
 
 Derived from Microsoft’s [FreeHand](https://github.com/microsoft/FreeHand). See [LICENSE](LICENSE) and
-[third-party notices](licenses/third-party.md).
+[licenses/third-party.md](licenses/third-party.md).

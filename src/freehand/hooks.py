@@ -10,11 +10,13 @@ Hooks let the person wire notifications, audit logs or policy checks without cha
 
 Each hook receives a JSON event object on stdin. A non-zero exit from `pre_bash` blocks the command and returns its
 stderr (or stdout) to the model as the refusal reason; other hooks are observational and never fail a turn.
-Freehand waits for the hook command itself; processes it starts in the background keep running after it exits.
+Freehand waits for the hook command itself. Background processes may outlive it on POSIX; native Windows
+intentionally tears down the entire contained Job tree when the hook ends.
 """
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -92,11 +94,17 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 stdin.write(body)
                 stdin.seek(0)
                 stdout, stderr = capture.Log(keep=32 * 1024), capture.Log(keep=32 * 1024)
-                process = subprocess.Popen(
-                    spec["command"], shell=True, start_new_session=True,
-                    stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    cwd=str(cwd) if cwd and cwd.is_dir() else None,
-                )
+                if os.name == "nt":
+                    native = capture.win_backend()
+                    process = native.spawn([native.bash_executable(), "--noprofile", "--norc", "-p", "-c", spec["command"]],
+                                           stdin=stdin, stderr=subprocess.PIPE,
+                                           cwd=str(cwd) if cwd and cwd.is_dir() else None)
+                else:
+                    process = subprocess.Popen(
+                        spec["command"], shell=True, start_new_session=True,
+                        stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        cwd=str(cwd) if cwd and cwd.is_dir() else None,
+                    )
                 rc, timed_out = capture.collect(process, stdout, spec["timeout_s"], check, stderr)
         except OSError as exc:
             if blocking:
