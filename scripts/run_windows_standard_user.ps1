@@ -77,6 +77,31 @@ $childResults = @{
     '112' = 'offline-conpty-crt-stdin-not-console'
     '113' = 'offline-conpty-crt-stdout-not-console'
     '114' = 'offline-conpty-direct-python-layout'
+    '115' = 'offline-conpty-native-probe-missing'
+    '116' = 'offline-conpty-native-probe-launch'
+    '117' = 'offline-conpty-native-probe-ready-timeout'
+    '118' = 'offline-conpty-native-probe-io-timeout'
+    '119' = 'offline-conpty-native-probe-unclassified-exit'
+    '120' = 'offline-conpty-native-probe-not-attached'
+    '121' = 'offline-conpty-native-stdin-null-conin-works'
+    '122' = 'offline-conpty-native-stdin-null-conin-failed'
+    '123' = 'offline-conpty-native-stdin-invalid-conin-works'
+    '124' = 'offline-conpty-native-stdin-invalid-conin-failed'
+    '125' = 'offline-conpty-native-stdin-pipe-conin-works'
+    '126' = 'offline-conpty-native-stdin-pipe-conin-failed'
+    '127' = 'offline-conpty-native-stdin-denied-conin-works'
+    '128' = 'offline-conpty-native-stdin-denied-conin-failed'
+    '129' = 'offline-conpty-native-stdin-not-console-conin-works'
+    '130' = 'offline-conpty-native-stdin-not-console-conin-failed'
+    '131' = 'offline-conpty-native-stdout-not-console'
+    '132' = 'offline-conpty-native-wrong-viewport'
+    '133' = 'offline-conpty-native-write-console'
+    '134' = 'offline-conpty-native-read-console'
+    '135' = 'offline-conpty-native-stdin-token-mismatch'
+    '140' = 'offline-conpty-native-passed-python-stdin-null'
+    '141' = 'offline-conpty-native-passed-python-stdin-invalid'
+    '142' = 'offline-conpty-native-passed-python-stdin-pipe'
+    '143' = 'offline-conpty-native-passed-python-stdin-access-denied'
 }
 $stage = 'bootstrap'
 $success = $false
@@ -136,6 +161,58 @@ try {
     foreach ($file in @('test_windows_private_state.py', 'test_filelocks.py', 'test_windows_job_runtime.py')) {
         Copy-Item -LiteralPath (Join-Path $fixtureTests $file) -Destination $copiedTests
     }
+
+    $stage = 'build-native-console-probe'
+    $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+    $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Installed compiler locator is missing.' }
+    $install = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $install.Count -ne 1 -or
+        -not [IO.Path]::IsPathFullyQualified($install[0]) -or $install[0] -match '["%\r\n]') {
+        throw 'Installed Windows x64 compiler is missing.'
+    }
+    $dev = Join-Path $install[0] 'Common7\Tools\VsDevCmd.bat'
+    if (-not (Test-Path -LiteralPath $dev -PathType Leaf)) { throw 'Installed compiler environment is missing.' }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_conpty_native_probe.c') -Destination $source
+    $batch = Join-Path $source 'build-conpty-native-probe.cmd'
+    @('@echo off',
+      ('call "' + $dev + '" -no_logo -arch=x64 -host_arch=x64'),
+      'if errorlevel 1 exit /b 1',
+      'cl.exe /nologo /TC /std:c17 /O1 /W4 /WX /MT windows_conpty_native_probe.c /link /SUBSYSTEM:CONSOLE',
+      'exit /b %errorlevel%') | Set-Content -LiteralPath $batch -Encoding ascii
+    $compile = [System.Diagnostics.ProcessStartInfo]::new()
+    $compile.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $compile.Arguments = '/d /s /c ""' + $batch + '""'
+    $compile.WorkingDirectory = $source
+    $compile.UseShellExecute = $false
+    $compile.RedirectStandardOutput = $true
+    $compile.RedirectStandardError = $true
+    # The installed compiler gets OS plumbing only, not the hosted job's tokens or config.
+    $compile.Environment.Clear()
+    foreach ($key in @('SystemRoot', 'SystemDrive', 'WINDIR', 'ComSpec', 'ProgramFiles',
+                       'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'PROCESSOR_ARCHITECTURE',
+                       'NUMBER_OF_PROCESSORS', 'PATHEXT')) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($value) { $compile.Environment[$key] = $value }
+    }
+    $compile.Environment['PATH'] = Join-Path $env:SystemRoot 'System32'
+    $compile.Environment['TEMP'] = $source
+    $compile.Environment['TMP'] = $source
+    $compiler = [System.Diagnostics.Process]::Start($compile)
+    try {
+        $compileOut = $compiler.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null, 4096)
+        $compileErr = $compiler.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null, 4096)
+        if (-not $compiler.WaitForExit(90000)) { throw 'Native compile timed out.' }
+        if ($compiler.ExitCode -ne 0 -or -not $compileOut.Wait(3000) -or -not $compileErr.Wait(3000)) {
+            throw 'Native console probe build failed.'
+        }
+    } finally {
+        if (-not $compiler.HasExited) { $compiler.Kill($true); [void]$compiler.WaitForExit(5000) }
+        $compiler.Dispose()
+    }
+    $nativeExe = Join-Path $source 'windows_conpty_native_probe.exe'
+    if (-not (Test-Path -LiteralPath $nativeExe -PathType Leaf)) { throw 'Native output missing.' }
+    Remove-Item -LiteralPath $batch -Force
 
     $stage = 'launch-unprivileged-profile'
     $start = [System.Diagnostics.ProcessStartInfo]::new()

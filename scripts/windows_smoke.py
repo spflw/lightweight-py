@@ -74,6 +74,31 @@ class SmokeStage(IntEnum):
     CONPTY_CRT_STDIN = 112
     CONPTY_CRT_STDOUT = 113
     CONPTY_BASE_RUNTIME = 114
+    CONPTY_NATIVE_MISSING = 115
+    CONPTY_NATIVE_LAUNCH = 116
+    CONPTY_NATIVE_READY = 117
+    CONPTY_NATIVE_IO = 118
+    CONPTY_NATIVE_OTHER = 119
+    CONPTY_NATIVE_NO_ATTACHMENT = 120
+    CONPTY_NATIVE_NULL_IN_CONIN_OK = 121
+    CONPTY_NATIVE_NULL_IN_CONIN_BAD = 122
+    CONPTY_NATIVE_INVALID_IN_CONIN_OK = 123
+    CONPTY_NATIVE_INVALID_IN_CONIN_BAD = 124
+    CONPTY_NATIVE_PIPE_IN_CONIN_OK = 125
+    CONPTY_NATIVE_PIPE_IN_CONIN_BAD = 126
+    CONPTY_NATIVE_DENIED_IN_CONIN_OK = 127
+    CONPTY_NATIVE_DENIED_IN_CONIN_BAD = 128
+    CONPTY_NATIVE_OTHER_IN_CONIN_OK = 129
+    CONPTY_NATIVE_OTHER_IN_CONIN_BAD = 130
+    CONPTY_NATIVE_STDOUT = 131
+    CONPTY_NATIVE_VIEWPORT = 132
+    CONPTY_NATIVE_WRITE = 133
+    CONPTY_NATIVE_READ = 134
+    CONPTY_NATIVE_TOKEN = 135
+    CONPTY_PYTHON_STDIN_NULL = 140
+    CONPTY_PYTHON_STDIN_INVALID = 141
+    CONPTY_PYTHON_STDIN_PIPE = 142
+    CONPTY_PYTHON_STDIN_DENIED = 143
 
 
 class CallbackFault(RuntimeError):
@@ -354,7 +379,8 @@ def smoke(command: list[str], edition: str, version: str, bash: Path, *,
                 if os.name == "nt":
                     phase(SmokeStage.CONPTY_LAUNCH)
                     from windows_console_smoke import exercise
-                    exercise([*command, "--connection", "toml-offline"], env, work, diagnostic=phase)
+                    exercise([*command, "--connection", "toml-offline"], env, work, diagnostic=phase,
+                             native_diagnostics=verified_windows_profile)
                 callback_failure()
                 phase(SmokeStage.CALLBACK_COUNT)
                 require(len(upstream.requests) == 3, "Wrong count of local model requests")

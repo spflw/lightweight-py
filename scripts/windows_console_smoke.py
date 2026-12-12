@@ -23,6 +23,8 @@ _SGR = re.compile(rb"\x1b\[[0-?]*[ -/]*m")
 _CURSOR_SPACE = re.compile(rb"\x1b\[(?:1)?C")
 _CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _HANDSHAKE = b"freehand-conpty-native-stdio"
+_NATIVE_READY = "freehand-conpty-native-probe-ready"
+_NATIVE_FAILURES = {code: SmokeStage(code) for code in range(120, 136)}
 _SOURCE_FAILURES = {
     113: SmokeStage.CONPTY_STDIO,
     114: SmokeStage.CONPTY_ATTACH,
@@ -31,6 +33,10 @@ _SOURCE_FAILURES = {
     117: SmokeStage.CONPTY_CRT_STDIN,
     118: SmokeStage.CONPTY_CRT_STDOUT,
     119: SmokeStage.CONPTY_BASE_RUNTIME,
+    140: SmokeStage.CONPTY_PYTHON_STDIN_NULL,
+    141: SmokeStage.CONPTY_PYTHON_STDIN_INVALID,
+    142: SmokeStage.CONPTY_PYTHON_STDIN_PIPE,
+    143: SmokeStage.CONPTY_PYTHON_STDIN_DENIED,
 }
 _SOURCE_CONSOLE_PROBE = r"""
 import ctypes, msvcrt, os, runpy, sys
@@ -39,7 +45,7 @@ from pathlib import Path
 
 # The process must have been attached by CreateProcessW. Do not repair or
 # replace its standard handles: Win32 and the CRT both must already work.
-kernel = ctypes.WinDLL("kernel32")
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 codepage = kernel.GetConsoleCP
 codepage.argtypes, codepage.restype = (), wintypes.UINT
 std = kernel.GetStdHandle
@@ -47,11 +53,24 @@ std.argtypes, std.restype = (wintypes.DWORD,), wintypes.HANDLE
 mode = kernel.GetConsoleMode
 mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 mode.restype = wintypes.BOOL
+filetype = kernel.GetFileType
+filetype.argtypes, filetype.restype = (wintypes.HANDLE,), wintypes.DWORD
+invalid_handle = ctypes.c_void_p(-1).value
 if not codepage():
     raise SystemExit(114)
 for descriptor, which in ((0, -10), (1, -11)):
     handle = std(which & 0xFFFFFFFF)
     if not handle or not mode(handle, ctypes.byref(wintypes.DWORD())):
+        why = ctypes.get_last_error()
+        if descriptor == 0:
+            if not handle:
+                raise SystemExit(140)
+            if handle == invalid_handle:
+                raise SystemExit(141)
+            if filetype(handle) == 3:  # FILE_TYPE_PIPE
+                raise SystemExit(142)
+            if why == 5:  # ERROR_ACCESS_DENIED
+                raise SystemExit(143)
         raise SystemExit(115 + descriptor)
     try:
         if not os.isatty(descriptor) or not mode(msvcrt.get_osfhandle(descriptor), ctypes.byref(wintypes.DWORD())):
@@ -122,12 +141,13 @@ class _COORD(ctypes.Structure):
 
 
 def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
-             diagnostic: Callable[[SmokeStage], None] | None = None) -> None:
+             diagnostic: Callable[[SmokeStage], None] | None = None,
+             native_diagnostics: bool = False, _native_only: bool = False) -> None:
     def phase(stage: SmokeStage) -> None:
         if diagnostic is not None:
             diagnostic(stage)
 
-    phase(SmokeStage.CONPTY_LAUNCH)
+    phase(SmokeStage.CONPTY_NATIVE_LAUNCH if _native_only else SmokeStage.CONPTY_LAUNCH)
     if os.name != "nt":
         raise OSError("ConPTY acceptance requires native Windows; it is not simulated.")
     import msvcrt
@@ -142,8 +162,16 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
     try:
         args, source_probe = _source_arguments([str(Path(command[0]).resolve(strict=True)), *command[1:]])
     except (OSError, RuntimeError, ValueError):
-        phase(SmokeStage.CONPTY_BASE_RUNTIME)
+        phase(SmokeStage.CONPTY_NATIVE_MISSING if _native_only else SmokeStage.CONPTY_BASE_RUNTIME)
         raise
+    if source_probe and native_diagnostics and not _native_only:
+        # The privileged fixture stages this compiled PE beside the read-only script.
+        native = Path(__file__).with_name("windows_conpty_native_probe.exe")
+        if not native.is_file():
+            phase(SmokeStage.CONPTY_NATIVE_MISSING)
+            raise RuntimeError("The fixed native console probe is missing.")
+        exercise([str(native)], env, cwd, diagnostic=diagnostic, _native_only=True)
+        phase(SmokeStage.CONPTY_LAUNCH)
     console = handle()
     read_in, write_in = os.pipe()
     read_out, write_out = os.pipe()
@@ -194,7 +222,10 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
             if not moved:
                 time.sleep(0.02)
         if first_prompt:
-            phase(_prompt_failure(_visible(bytes(output)), code, source_probe))
+            if _native_only and code is not None:
+                phase(_NATIVE_FAILURES.get(code, SmokeStage.CONPTY_NATIVE_OTHER))
+            elif not _native_only:
+                phase(_prompt_failure(_visible(bytes(output)), code, source_probe))
         raise RuntimeError(f"Windows terminal did not show {phrase!r}.")
 
     with os.fdopen(read_out, "rb", buffering=0) as receive:
@@ -241,6 +272,22 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
             k.CloseHandle(pi.thread)
             pi.thread = None
 
+            if _native_only:
+                phase(SmokeStage.CONPTY_NATIVE_READY)
+                wait_text(receive, _NATIVE_READY, 0)
+                phase(SmokeStage.CONPTY_NATIVE_IO)
+                os.write(write_in, b"FHCONPTY42\r")
+                limit = time.monotonic() + 8
+                code = child.poll()
+                while code is None and time.monotonic() < limit:
+                    pump(receive)
+                    time.sleep(0.02)
+                    code = child.poll()
+                if code != 0:
+                    if code is not None:
+                        phase(_NATIVE_FAILURES.get(code, SmokeStage.CONPTY_NATIVE_OTHER))
+                    raise RuntimeError("The native console did not complete bidirectional I/O.")
+                return
             phase(SmokeStage.CONPTY_PROMPT)
             wait_text(receive, "Ask anything", 0)
             phase(SmokeStage.CONPTY_MODELS)
