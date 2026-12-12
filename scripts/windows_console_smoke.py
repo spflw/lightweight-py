@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import re
 from pathlib import Path
 import subprocess
 import threading
@@ -13,6 +14,66 @@ from typing import Callable
 from windows_smoke import SmokeStage
 
 from freehand.runtime import win_job
+
+
+# Allow styling and one-cell horizontal spacing without joining lines or
+# concatenating unrelated screen positions.
+_SGR = re.compile(rb"\x1b\[[0-?]*[ -/]*m")
+_CURSOR_SPACE = re.compile(rb"\x1b\[(?:1)?C")
+_CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_HANDSHAKE = b"freehand-conpty-native-stdio"
+_BAD_STDIO = 113
+_SOURCE_CONSOLE_PROBE = r"""
+import ctypes, msvcrt, os, runpy, sys
+from ctypes import wintypes
+mode = ctypes.WinDLL("kernel32").GetConsoleMode
+mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+mode.restype = wintypes.BOOL
+try:
+    for descriptor in (0, 1):
+        if not (os.isatty(descriptor) and
+                mode(msvcrt.get_osfhandle(descriptor), ctypes.byref(wintypes.DWORD()))):
+            raise SystemExit(113)
+except (OSError, ValueError):
+    raise SystemExit(113) from None
+print("freehand-conpty-native-stdio", flush=True)
+# This is the exact normal entry module. No simulated input or renderer.
+runpy.run_module("freehand", run_name="__main__", alter_sys=True)
+"""
+
+
+def _visible(raw: bytes) -> bytes:
+    return _CURSOR_SPACE.sub(b" ", _SGR.sub(b"", raw))
+
+
+def _source_arguments(args: list[str]) -> tuple[list[str], bool]:
+    if args[1:5] != ["-I", "-B", "-m", "freehand"]:
+        return args, False
+    return [args[0], "-I", "-B", "-c", _SOURCE_CONSOLE_PROBE, *args[5:]], True
+
+
+def _prompt_failure(output: bytes, code: int | None, source_probe: bool) -> SmokeStage:
+    data = _CONTROL.sub(b"", output).lower()
+    if (source_probe and code == _BAD_STDIO
+            or b"the interactive session needs a windows console" in data
+            or b"the interactive session needs a terminal" in data
+            or b"input is not a terminal" in data):
+        return SmokeStage.CONPTY_STDIO
+    if b"do you trust the files in this folder?" in data:
+        return SmokeStage.CONPTY_TRUST
+    if (source_probe and code in (100, 101, 103, 104, 106, 107, 108, 109)
+            and _HANDSHAKE not in data):
+        return SmokeStage.CONPTY_VENV_LAUNCHER
+    if b"traceback (most recent call last):" in data:
+        return (SmokeStage.CONPTY_TOOLKIT if b"prompt_toolkit" in data
+                else SmokeStage.CONPTY_UNCAUGHT)
+    if code is not None:
+        return SmokeStage.CONPTY_EARLY_EXIT
+    if source_probe and _HANDSHAKE not in data:
+        return SmokeStage.CONPTY_NO_HANDSHAKE
+    if not data.replace(_HANDSHAKE, b"", 1).strip():
+        return SmokeStage.CONPTY_NO_FRAME
+    return SmokeStage.CONPTY_OTHER_FRAME
 
 
 class _COORD(ctypes.Structure):
@@ -37,7 +98,7 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
     create.restype = ctypes.c_int32
     close = k.ClosePseudoConsole
     close.argtypes, close.restype = [handle], None
-    args = [str(Path(command[0]).resolve(strict=True)), *command[1:]]
+    args, source_probe = _source_arguments([str(Path(command[0]).resolve(strict=True)), *command[1:]])
     console = handle()
     read_in, write_in = os.pipe()
     read_out, write_out = os.pipe()
@@ -60,16 +121,36 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
     def wait_text(pipe, phrase: str, offset: int) -> None:
         marker = phrase.encode("utf-8")
         deadline = time.monotonic() + 16
+        code = None
+        first_prompt = offset == 0
         while time.monotonic() < deadline:
-            moved = pump(pipe)
-            if marker in output[offset:]:
+            try:
+                moved = pump(pipe)
+            except OSError:
+                phase(SmokeStage.CONPTY_READ)
+                raise
+            code = child.poll()
+            visible = _visible(bytes(output[offset:]))
+            if (code is None and marker in visible
+                    and (not (first_prompt and source_probe) or _HANDSHAKE in visible)):
                 return
-            if child.poll() is not None:
+            if code is not None:
+                # The last VT writes may be pending even after process exit.
+                drain_until = min(deadline, time.monotonic() + 0.2)
+                while time.monotonic() < drain_until:
+                    try:
+                        moved = pump(pipe)
+                    except OSError:
+                        phase(SmokeStage.CONPTY_READ)
+                        raise
+                    if not moved:
+                        time.sleep(0.02)
                 break
             if not moved:
                 time.sleep(0.02)
-        tail = bytes(output[-2000:]).decode("utf-8", "replace")
-        raise RuntimeError(f"Windows terminal did not show {phrase!r}: {tail!r}")
+        if first_prompt:
+            phase(_prompt_failure(_visible(bytes(output)), code, source_probe))
+        raise RuntimeError(f"Windows terminal did not show {phrase!r}.")
 
     with os.fdopen(read_out, "rb", buffering=0) as receive:
         try:
@@ -77,10 +158,6 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
                             0, ctypes.byref(console))
             if result < 0:
                 raise OSError(f"CreatePseudoConsole failed (HRESULT {result & 0xFFFFFFFF:#010x}).")
-            os.close(read_in)
-            read_in = -1
-            os.close(write_out)
-            write_out = -1
             needed = ctypes.c_size_t()
             k.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(needed))
             if not needed.value:
@@ -103,6 +180,11 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
             if not k.CreateProcessW(args[0], raw, None, None, False, flags, block, str(cwd),
                                     ctypes.byref(start), ctypes.byref(pi)):
                 raise win_job._error("Create suspended ConPTY child")
+            # Keep the host copies until the child has attached to ConPTY.
+            os.close(read_in)
+            read_in = -1
+            os.close(write_out)
+            write_out = -1
             if not k.AssignProcessToJobObject(job, pi.process):
                 raise win_job._error("Contain ConPTY child before it runs")
             if k.ResumeThread(pi.thread) != 1:

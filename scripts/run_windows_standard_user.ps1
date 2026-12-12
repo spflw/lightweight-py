@@ -61,6 +61,16 @@ $childResults = @{
     '96' = 'offline-connection-list-local-readiness'
     '97' = 'offline-connection-list-finished-without-fixture'
     '98' = 'offline-connection-list-nonzero-unclassified'
+    '99' = 'offline-conpty-not-console-stdio'
+    '100' = 'offline-conpty-unexpected-project-trust-dialog'
+    '101' = 'offline-conpty-python-venv-launcher-exit'
+    '102' = 'offline-conpty-prompt-toolkit-crash'
+    '103' = 'offline-conpty-cli-stack-error'
+    '104' = 'offline-conpty-child-exited-before-render'
+    '105' = 'offline-conpty-stdio-proved-but-no-app-frame'
+    '106' = 'offline-conpty-unexpected-app-frame'
+    '107' = 'offline-conpty-output-pipe-read'
+    '108' = 'offline-conpty-no-native-stdio-handshake'
 }
 $stage = 'bootstrap'
 $success = $false
