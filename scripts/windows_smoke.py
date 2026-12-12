@@ -46,6 +46,18 @@ class SmokeStage(IntEnum):
     CONPTY_CLOSE = 84
     TOOL_SCHEMA = 85
     TOOL_RECEIPT = 86
+    CONNECTION_START = 87
+    CONNECTION_TIMEOUT = 88
+    CONNECTION_KNOWN_FOLDER = 89
+    CONNECTION_HOME_OVERRIDE = 90
+    CONNECTION_HOME_OR_LOCK = 91
+    CONNECTION_JSON_READ = 92
+    CONNECTION_JSON_INVALID = 93
+    CONNECTION_TOML_READ = 94
+    CONNECTION_TOML_INVALID = 95
+    CONNECTION_READINESS = 96
+    CONNECTION_ROW_MISSING = 97
+    CONNECTION_OTHER_EXIT = 98
 
 
 class CallbackFault(RuntimeError):
@@ -136,7 +148,46 @@ class Handler(BaseHTTPRequestHandler):
             self.server.failure = SmokeStage.CALLBACK_IO
 
 
-def isolated_env(root: Path, bash: Path) -> dict[str, str]:
+def _connection_list_exit(stderr: str, home: Path) -> SmokeStage:
+    """Map known local failures to enum values. Never forward a command's raw output."""
+    first = stderr.lstrip().partition("\n")[0].strip().casefold()
+    preflight = "a verified private windows edition home and workspace lock directory are required:"
+    if first.startswith(preflight):
+        detail = first[len(preflight):].lstrip()
+        if detail.startswith(("could not locate the current user's windows local application data",
+                              "windows localappdata", "windows state needs a local user data directory",
+                              "windows state requires a fixed local ntfs volume")):
+            return SmokeStage.CONNECTION_KNOWN_FOLDER
+        if detail.startswith(("choose a private state directory inside", "invalid windows state directory")):
+            return SmokeStage.CONNECTION_HOME_OVERRIDE
+        return SmokeStage.CONNECTION_HOME_OR_LOCK
+    json_file = str(home / "config.json").casefold()
+    if first.startswith((json_file + " ", json_file + ":")):
+        return (SmokeStage.CONNECTION_JSON_READ if first[len(json_file):].startswith(" cannot be read")
+                else SmokeStage.CONNECTION_JSON_INVALID)
+    toml_file = str(home / "providers.toml").casefold() + ":"
+    if first.startswith(toml_file):
+        detail = first[len(toml_file):].lstrip()
+        if detail.startswith(("windows state", "the windows state", "could not verify",
+                              "could not read windows state", "[winerror ", "[errno ", "providers.toml must",
+                              "providers.toml exceeds")):
+            return SmokeStage.CONNECTION_TOML_READ
+        return SmokeStage.CONNECTION_TOML_INVALID
+    if first == "could not read or update the connection.":
+        return SmokeStage.CONNECTION_READINESS
+    return SmokeStage.CONNECTION_OTHER_EXIT
+
+
+def _disposable_windows_profile(local_data: Path) -> dict[str, str]:
+    # Only the verified hosted user calls this. Use its actual default layout
+    # rather than rebinding Windows shell folder variables to fake directories.
+    profile = local_data.parent.parent
+    require(local_data == profile / "AppData" / "Local", "The disposable Windows profile uses a redirected Known Folder")
+    return {"USERPROFILE": str(profile), "APPDATA": str(local_data.parent / "Roaming"),
+            "LOCALAPPDATA": str(local_data)}
+
+
+def isolated_env(root: Path, bash: Path, *, verified_windows_profile: bool = False) -> dict[str, str]:
     # Preserve only OS plumbing. Do not copy tokens, proxy settings, config or tools from the caller.
     names = ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "WINDIR", "PROCESSOR_ARCHITECTURE",
              "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "NUMBER_OF_PROCESSORS")
@@ -149,16 +200,19 @@ def isolated_env(root: Path, bash: Path) -> dict[str, str]:
     temp, profile = root / "temp", root / "profile"
     temp.mkdir()
     profile.mkdir()
-    return {**env, "PATH": os.pathsep.join(paths), "HOME": str(profile),
-            "USERPROFILE": str(profile), "APPDATA": str(profile),
-            "LOCALAPPDATA": str(root.parent if os.name == "nt" else profile), "TEMP": str(temp),
+    aliases = {"USERPROFILE": str(profile), "APPDATA": str(profile),
+               "LOCALAPPDATA": str(root.parent if os.name == "nt" else profile)}
+    if verified_windows_profile:
+        require(os.name == "nt", "Disposable Windows profile selection is only valid on Windows")
+        aliases = _disposable_windows_profile(root.parent)
+    return {**env, **aliases, "PATH": os.pathsep.join(paths), "HOME": str(profile), "TEMP": str(temp),
             "TMP": str(temp), "TMPDIR": str(temp), "FREEHAND_HOME": str(root / "smoke-home"),
             "FREEHAND_BASH": str(bash), "NO_PROXY": "127.0.0.1,localhost",
             "PYTHONUTF8": "1", "PYINSTALLER_RESET_ENVIRONMENT": "1"}
 
 
 def smoke(command: list[str], edition: str, version: str, bash: Path, *,
-          diagnostic: Callable[[SmokeStage], None] | None = None) -> None:
+          diagnostic: Callable[[SmokeStage], None] | None = None, verified_windows_profile: bool = False) -> None:
     def phase(stage: SmokeStage) -> None:
         if diagnostic is not None:
             diagnostic(stage)
@@ -172,14 +226,28 @@ def smoke(command: list[str], edition: str, version: str, bash: Path, *,
         sandbox = Path(temp)
         work = sandbox / "fresh workspace"
         work.mkdir()
-        env = isolated_env(sandbox, bash)
+        env = isolated_env(sandbox, bash, verified_windows_profile=verified_windows_profile)
         home = Path(env["FREEHAND_HOME"])
         env[f"{edition.upper()}_HOME"] = str(home)
 
         def run(*args: str, input_text: str | None = None) -> str:
-            result = subprocess.run([*command, *args], input=input_text, env=env, cwd=work, capture_output=True,
-                                    text=True, encoding="utf-8", errors="replace", timeout=45, check=False)
+            listing = args == ("connections", "list")
+            try:
+                result = subprocess.run([*command, *args], input=input_text, env=env, cwd=work, capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", timeout=45, check=False)
+            except subprocess.TimeoutExpired:
+                if listing:
+                    phase(SmokeStage.CONNECTION_TIMEOUT)
+                raise
+            except OSError:
+                if listing:
+                    phase(SmokeStage.CONNECTION_START)
+                raise
             if result.returncode:
+                if listing:
+                    phase(_connection_list_exit(result.stderr, home))
+                    if diagnostic is not None:
+                        raise RuntimeError("The fixed connection-list fixture failed")
                 raise RuntimeError(f"{edition} {' '.join(args)} exited {result.returncode}:\n"
                                    + (result.stderr.strip() or result.stdout.strip())[:4000])
             return result.stdout
@@ -214,7 +282,10 @@ def smoke(command: list[str], edition: str, version: str, bash: Path, *,
                     "projects": {str(work.resolve()): "untrusted"},
                     "compaction": {"enabled": False}}), encoding="utf-8")
                 phase(SmokeStage.CONNECTION_LIST)
-                require("toml-offline" in run("connections", "list"), "The isolated connection did not load")
+                listed = run("connections", "list")
+                phase(SmokeStage.CONNECTION_ROW_MISSING)
+                require(any(line.split(maxsplit=1)[:1] == ["toml-offline"] for line in listed.splitlines()),
+                        "The isolated connection did not load")
 
                 def callback_failure() -> None:
                     if upstream.failure is not None:

@@ -57,7 +57,8 @@ def main() -> int:
             result = int(stage)
 
         smoke([sys.executable, "-I", "-B", "-m", "freehand"], EDITION,
-              importlib.metadata.version("freehand-ai"), Path(bash), diagnostic=step)
+              importlib.metadata.version("freehand-ai"), Path(bash), diagnostic=step,
+              verified_windows_profile=True)
     except Exception:
         return result
     return 0
