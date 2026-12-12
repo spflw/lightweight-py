@@ -102,6 +102,17 @@ $childResults = @{
     '141' = 'offline-conpty-native-passed-python-stdin-invalid'
     '142' = 'offline-conpty-native-passed-python-stdin-pipe'
     '143' = 'offline-conpty-native-passed-python-stdin-access-denied'
+    '145' = 'offline-conpty-fixture-not-observed-console-context'
+    '146' = 'offline-conpty-fixture-open-console-handles'
+    '147' = 'offline-conpty-fixture-pinned-command-arguments'
+    '148' = 'offline-conpty-fixture-stdio-handle-list'
+    '149' = 'offline-conpty-fixture-python-spawn'
+    '150' = 'offline-conpty-fixture-python-job-containment'
+    '151' = 'offline-conpty-fixture-python-resume'
+    '152' = 'offline-conpty-fixture-python-wait'
+    '153' = 'offline-conpty-python-wrong-viewport'
+    '154' = 'offline-conpty-python-streams-not-console'
+    '155' = 'offline-conpty-python-stderr-not-console'
 }
 $stage = 'bootstrap'
 $success = $false

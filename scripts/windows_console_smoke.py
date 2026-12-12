@@ -24,7 +24,8 @@ _CURSOR_SPACE = re.compile(rb"\x1b\[(?:1)?C")
 _CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _HANDSHAKE = b"freehand-conpty-native-stdio"
 _NATIVE_READY = "freehand-conpty-native-probe-ready"
-_NATIVE_FAILURES = {code: SmokeStage(code) for code in range(120, 136)}
+_NATIVE_REOPENED = 144  # a real attached console round trip passed via CONIN$/CONOUT$
+_NATIVE_FAILURES = {code: SmokeStage(code) for code in (*range(120, 136), 146)}
 _SOURCE_FAILURES = {
     113: SmokeStage.CONPTY_STDIO,
     114: SmokeStage.CONPTY_ATTACH,
@@ -37,6 +38,7 @@ _SOURCE_FAILURES = {
     141: SmokeStage.CONPTY_PYTHON_STDIN_INVALID,
     142: SmokeStage.CONPTY_PYTHON_STDIN_PIPE,
     143: SmokeStage.CONPTY_PYTHON_STDIN_DENIED,
+    **{code: SmokeStage(code) for code in (*range(120, 136), *range(145, 156))},
 }
 _SOURCE_CONSOLE_PROBE = r"""
 import ctypes, msvcrt, os, runpy, sys
@@ -58,7 +60,7 @@ filetype.argtypes, filetype.restype = (wintypes.HANDLE,), wintypes.DWORD
 invalid_handle = ctypes.c_void_p(-1).value
 if not codepage():
     raise SystemExit(114)
-for descriptor, which in ((0, -10), (1, -11)):
+for descriptor, which, stream in ((0, -10, sys.stdin), (1, -11, sys.stdout), (2, -12, sys.stderr)):
     handle = std(which & 0xFFFFFFFF)
     if not handle or not mode(handle, ctypes.byref(wintypes.DWORD())):
         why = ctypes.get_last_error()
@@ -71,12 +73,26 @@ for descriptor, which in ((0, -10), (1, -11)):
                 raise SystemExit(142)
             if why == 5:  # ERROR_ACCESS_DENIED
                 raise SystemExit(143)
-        raise SystemExit(115 + descriptor)
+        raise SystemExit(155 if descriptor == 2 else 115 + descriptor)
     try:
         if not os.isatty(descriptor) or not mode(msvcrt.get_osfhandle(descriptor), ctypes.byref(wintypes.DWORD())):
-            raise SystemExit(117 + descriptor)
+            raise SystemExit(155 if descriptor == 2 else 117 + descriptor)
+        if stream is None or stream.fileno() != descriptor or not stream.isatty():
+            raise SystemExit(154)
     except (OSError, ValueError):
-        raise SystemExit(117 + descriptor) from None
+        raise SystemExit(155 if descriptor == 2 else 117 + descriptor) from None
+class ScreenInfo(ctypes.Structure):
+    _fields_ = [("buffer_size", ctypes.c_int16 * 2), ("cursor", ctypes.c_int16 * 2),
+                ("attributes", wintypes.WORD), ("window", ctypes.c_int16 * 4),
+                ("maximum", ctypes.c_int16 * 2)]
+screen = kernel.GetConsoleScreenBufferInfo
+screen.argtypes, screen.restype = (wintypes.HANDLE, ctypes.POINTER(ScreenInfo)), wintypes.BOOL
+info = ScreenInfo()
+if not screen(std(0xFFFFFFF5), ctypes.byref(info)):
+    raise SystemExit(153)
+left, top, right, bottom = info.window
+if (right - left + 1, bottom - top + 1) != (105, 30):
+    raise SystemExit(153)
 packages = Path(sys.argv.pop(1))
 if not packages.is_absolute() or not (packages / "freehand" / "__main__.py").is_file():
     raise SystemExit(119)
@@ -142,7 +158,7 @@ class _COORD(ctypes.Structure):
 
 def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
              diagnostic: Callable[[SmokeStage], None] | None = None,
-             native_diagnostics: bool = False, _native_only: bool = False) -> None:
+             native_diagnostics: bool = False, _native_only: bool = False) -> bool | None:
     def phase(stage: SmokeStage) -> None:
         if diagnostic is not None:
             diagnostic(stage)
@@ -164,13 +180,18 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
     except (OSError, RuntimeError, ValueError):
         phase(SmokeStage.CONPTY_NATIVE_MISSING if _native_only else SmokeStage.CONPTY_BASE_RUNTIME)
         raise
+    bridge = False
     if source_probe and native_diagnostics and not _native_only:
         # The privileged fixture stages this compiled PE beside the read-only script.
         native = Path(__file__).with_name("windows_conpty_native_probe.exe")
         if not native.is_file():
             phase(SmokeStage.CONPTY_NATIVE_MISSING)
             raise RuntimeError("The fixed native console probe is missing.")
-        exercise([str(native)], env, cwd, diagnostic=diagnostic, _native_only=True)
+        bridge = bool(exercise([str(native)], env, cwd, diagnostic=diagnostic, _native_only=True))
+        if bridge:
+            # The native child already proved this is the hosted PIPE inheritance case.
+            # Give the pinned runtime real same-console handles at process startup.
+            args = [str(native.resolve(strict=True)), "--bridge-stdio", *args]
         phase(SmokeStage.CONPTY_LAUNCH)
     console = handle()
     read_in, write_in = os.pipe()
@@ -191,7 +212,7 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
             return True
         return False
 
-    def wait_text(pipe, phrase: str, offset: int) -> None:
+    def wait_text(pipe, phrase: str, offset: int, *, native_marker: bool = False) -> None:
         marker = phrase.encode("utf-8")
         deadline = time.monotonic() + 16
         code = None
@@ -205,7 +226,7 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
             code = child.poll()
             visible = _visible(bytes(output[offset:]))
             if (code is None and marker in visible
-                    and (not (first_prompt and source_probe) or _HANDSHAKE in visible)):
+                    and (native_marker or not (first_prompt and source_probe) or _HANDSHAKE in visible)):
                 return
             if code is not None:
                 # The last VT writes may be pending even after process exit.
@@ -272,22 +293,24 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
             k.CloseHandle(pi.thread)
             pi.thread = None
 
-            if _native_only:
+            if _native_only or bridge:
                 phase(SmokeStage.CONPTY_NATIVE_READY)
-                wait_text(receive, _NATIVE_READY, 0)
+                wait_text(receive, _NATIVE_READY, 0, native_marker=True)
                 phase(SmokeStage.CONPTY_NATIVE_IO)
                 os.write(write_in, b"FHCONPTY42\r")
+
+            if _native_only:
                 limit = time.monotonic() + 8
                 code = child.poll()
                 while code is None and time.monotonic() < limit:
                     pump(receive)
                     time.sleep(0.02)
                     code = child.poll()
-                if code != 0:
+                if code not in (0, _NATIVE_REOPENED):
                     if code is not None:
                         phase(_NATIVE_FAILURES.get(code, SmokeStage.CONPTY_NATIVE_OTHER))
                     raise RuntimeError("The native console did not complete bidirectional I/O.")
-                return
+                return code == _NATIVE_REOPENED
             phase(SmokeStage.CONPTY_PROMPT)
             wait_text(receive, "Ask anything", 0)
             phase(SmokeStage.CONPTY_MODELS)
