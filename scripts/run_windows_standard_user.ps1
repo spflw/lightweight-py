@@ -71,6 +71,12 @@ $childResults = @{
     '106' = 'offline-conpty-unexpected-app-frame'
     '107' = 'offline-conpty-output-pipe-read'
     '108' = 'offline-conpty-no-native-stdio-handshake'
+    '109' = 'offline-conpty-not-attached-to-console'
+    '110' = 'offline-conpty-win32-stdin-not-console'
+    '111' = 'offline-conpty-win32-stdout-not-console'
+    '112' = 'offline-conpty-crt-stdin-not-console'
+    '113' = 'offline-conpty-crt-stdout-not-console'
+    '114' = 'offline-conpty-direct-python-layout'
 }
 $stage = 'bootstrap'
 $success = $false

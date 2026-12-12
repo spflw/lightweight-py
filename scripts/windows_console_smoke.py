@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -22,20 +23,45 @@ _SGR = re.compile(rb"\x1b\[[0-?]*[ -/]*m")
 _CURSOR_SPACE = re.compile(rb"\x1b\[(?:1)?C")
 _CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _HANDSHAKE = b"freehand-conpty-native-stdio"
-_BAD_STDIO = 113
+_SOURCE_FAILURES = {
+    113: SmokeStage.CONPTY_STDIO,
+    114: SmokeStage.CONPTY_ATTACH,
+    115: SmokeStage.CONPTY_WIN32_STDIN,
+    116: SmokeStage.CONPTY_WIN32_STDOUT,
+    117: SmokeStage.CONPTY_CRT_STDIN,
+    118: SmokeStage.CONPTY_CRT_STDOUT,
+    119: SmokeStage.CONPTY_BASE_RUNTIME,
+}
 _SOURCE_CONSOLE_PROBE = r"""
 import ctypes, msvcrt, os, runpy, sys
 from ctypes import wintypes
-mode = ctypes.WinDLL("kernel32").GetConsoleMode
+from pathlib import Path
+
+# The process must have been attached by CreateProcessW. Do not repair or
+# replace its standard handles: Win32 and the CRT both must already work.
+kernel = ctypes.WinDLL("kernel32")
+codepage = kernel.GetConsoleCP
+codepage.argtypes, codepage.restype = (), wintypes.UINT
+std = kernel.GetStdHandle
+std.argtypes, std.restype = (wintypes.DWORD,), wintypes.HANDLE
+mode = kernel.GetConsoleMode
 mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 mode.restype = wintypes.BOOL
-try:
-    for descriptor in (0, 1):
-        if not (os.isatty(descriptor) and
-                mode(msvcrt.get_osfhandle(descriptor), ctypes.byref(wintypes.DWORD()))):
-            raise SystemExit(113)
-except (OSError, ValueError):
-    raise SystemExit(113) from None
+if not codepage():
+    raise SystemExit(114)
+for descriptor, which in ((0, -10), (1, -11)):
+    handle = std(which & 0xFFFFFFFF)
+    if not handle or not mode(handle, ctypes.byref(wintypes.DWORD())):
+        raise SystemExit(115 + descriptor)
+    try:
+        if not os.isatty(descriptor) or not mode(msvcrt.get_osfhandle(descriptor), ctypes.byref(wintypes.DWORD())):
+            raise SystemExit(117 + descriptor)
+    except (OSError, ValueError):
+        raise SystemExit(117 + descriptor) from None
+packages = Path(sys.argv.pop(1))
+if not packages.is_absolute() or not (packages / "freehand" / "__main__.py").is_file():
+    raise SystemExit(119)
+sys.path.insert(0, str(packages))
 print("freehand-conpty-native-stdio", flush=True)
 # This is the exact normal entry module. No simulated input or renderer.
 runpy.run_module("freehand", run_name="__main__", alter_sys=True)
@@ -49,13 +75,28 @@ def _visible(raw: bytes) -> bytes:
 def _source_arguments(args: list[str]) -> tuple[list[str], bool]:
     if args[1:5] != ["-I", "-B", "-m", "freehand"]:
         return args, False
-    return [args[0], "-I", "-B", "-c", _SOURCE_CONSOLE_PROBE, *args[5:]], True
+    # The Windows venv launcher spawns a second process with
+    # STARTF_USESTDHANDLES. That can preserve redirected handles rather than
+    # exercise CreateProcessW's actual ConPTY stdio for the Python client.
+    # Bypass only the source test's launcher, not the installed entry module.
+    venv = Path(sys.prefix).resolve(strict=True)
+    base = Path(sys.base_prefix).resolve(strict=True)
+    runtime = (base / "python.exe").resolve(strict=True)
+    locked = (venv / "Lib" / "site-packages").resolve(strict=True)
+    if (venv == base or runtime.parent != base or Path(sys._base_executable).resolve(strict=True) != runtime
+            or Path(args[0]).resolve(strict=True) != Path(sys.executable).resolve(strict=True)
+            or not locked.is_relative_to(venv) or not (locked / "freehand" / "__main__.py").is_file()):
+        raise RuntimeError("The fixed Windows build interpreter and its locked package are required.")
+    # -I retains no cwd or user environment imports; -S excludes base site
+    # packages. Only the same read-only installed venv distribution is added.
+    return [str(runtime), "-I", "-S", "-B", "-c", _SOURCE_CONSOLE_PROBE, str(locked), *args[5:]], True
 
 
 def _prompt_failure(output: bytes, code: int | None, source_probe: bool) -> SmokeStage:
     data = _CONTROL.sub(b"", output).lower()
-    if (source_probe and code == _BAD_STDIO
-            or b"the interactive session needs a windows console" in data
+    if source_probe and code in _SOURCE_FAILURES:
+        return _SOURCE_FAILURES[code]
+    if (b"the interactive session needs a windows console" in data
             or b"the interactive session needs a terminal" in data
             or b"input is not a terminal" in data):
         return SmokeStage.CONPTY_STDIO
@@ -98,7 +139,11 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
     create.restype = ctypes.c_int32
     close = k.ClosePseudoConsole
     close.argtypes, close.restype = [handle], None
-    args, source_probe = _source_arguments([str(Path(command[0]).resolve(strict=True)), *command[1:]])
+    try:
+        args, source_probe = _source_arguments([str(Path(command[0]).resolve(strict=True)), *command[1:]])
+    except (OSError, RuntimeError, ValueError):
+        phase(SmokeStage.CONPTY_BASE_RUNTIME)
+        raise
     console = handle()
     read_in, write_in = os.pipe()
     read_out, write_out = os.pipe()
@@ -172,6 +217,8 @@ def exercise(command: list[str], env: dict[str, str], cwd: Path, *,
                 raise win_job._error("Attach ConPTY to child")
             start = win_job._STARTUPINFOEX()
             start.start.cb = ctypes.sizeof(start)
+            # Do not set STARTF_USESTDHANDLES or pass a handle allowlist: the
+            # pseudoconsole start attribute supplies its own standard handles.
             start.attributes = ctypes.addressof(attributes)
             raw = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
             block = win_job._env_block(env)
