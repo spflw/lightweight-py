@@ -39,8 +39,8 @@ def verify_pe_x64(path: Path) -> None:
 
 def licenses(target: Path) -> None:
     """Keep redistributable dependency notices with the build artifact, not the build environment."""
-    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-        shutil.copyfile(ROOT / name, target / name)
+    shutil.copyfile(ROOT / "LICENSE", target / "LICENSE")
+    shutil.copyfile(ROOT / "licenses" / "third-party.md", target / "THIRD_PARTY_NOTICES.md")
     for name in ("LICENSE.txt", "LICENSE"):
         source = Path(sys.base_prefix) / name
         if source.is_file():

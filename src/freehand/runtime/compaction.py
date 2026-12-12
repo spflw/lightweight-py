@@ -2,7 +2,7 @@
 
 Adapted from pi-mono (https://github.com/badlogic/pi-mono, MIT License, Copyright (c) 2026 Earendil Inc.):
 packages/coding-agent/src/core/compaction/compaction.ts and utils.ts, packages/coding-agent/src/core/messages.ts and
-packages/ai/src/utils/overflow.ts. See THIRD_PARTY_NOTICES.md for the full license.
+packages/ai/src/utils/overflow.ts. See licenses/third-party.md for the full license.
 """
 from __future__ import annotations
 

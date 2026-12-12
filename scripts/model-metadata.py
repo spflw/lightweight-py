@@ -3,7 +3,7 @@
     uv run python scripts/model-metadata.py
     uv run python scripts/model-metadata.py --source /path/to/api.json
 
-The same input produces the same output. Licensing: THIRD_PARTY_NOTICES.md, section 1.
+The same input produces the same output. Licensing: licenses/third-party.md, section 1.
 """
 from __future__ import annotations
 
