@@ -11,34 +11,14 @@ Use the [latest stable release](https://github.com/spflw/lightweight-py/releases
 Apple Silicon (macOS 11+) or x86_64 Linux (glibc 2.17+). To install, you need
 curl and Python 3.9+; the installed CLI does not need system Python.
 
-Review the [pinned installer source](https://github.com/spflw/lightweight-py/blob/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh).
-This command saves it to a new directory, checks its SHA-256, then installs **only if the check passes**:
-
 ```sh
-(
-  installer_dir="$(mktemp -d "${TMPDIR:-/tmp}/lightweight-py-installer.XXXXXX")" || exit 1
-  installer="$installer_dir/install.sh"
-  curl -q --proto '=https' --tlsv1.2 -fsS -o "$installer" \
-    'https://raw.githubusercontent.com/spflw/lightweight-py/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh' || exit 1
-
-  if command -v shasum >/dev/null 2>&1; then
-    digest="$(shasum -a 256 < "$installer")" || exit 1
-  elif command -v sha256sum >/dev/null 2>&1; then
-    digest="$(sha256sum < "$installer")" || exit 1
-  else
-    printf '%s\n' 'Install requires shasum or sha256sum; nothing was run.' >&2
-    exit 1
-  fi
-  if [ "${digest%% *}" != '9a2136e20997044da885101286c934ffb73319fc15a36d03a190b946b1b817f0' ]; then
-    printf '%s\n' 'Installer SHA-256 mismatch; the installer was not run.' >&2
-    exit 1
-  fi
-
-  sh "$installer"
-)
+curl -q -fsS --proto '=https' --tlsv1.2 'https://raw.githubusercontent.com/spflw/lightweight-py/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh' | sh
 ```
 
-Rerun the same installer to update lightweight-py. It installs the latest stable standalone
+This runs the [pinned installer](https://github.com/spflw/lightweight-py/blob/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh) directly. A saved copy can be verified
+against SHA-256 `9a2136e20997044da885101286c934ffb73319fc15a36d03a190b946b1b817f0` and used to uninstall.
+
+Rerun the same command to update lightweight-py. It installs the latest stable standalone
 executable and its verified license/notices without changing other tools, shell settings,
 or your app data. On success it prints commands to check the version, start and uninstall;
 it does not launch the app. In the app, use /connect for a non-default provider, then /models
