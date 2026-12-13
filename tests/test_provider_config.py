@@ -36,6 +36,9 @@ def test_executables_create_separate_homes(tmp_path, monkeypatch, capsys):
             main(["--version"])
         assert exc.value.code == 0
         assert capsys.readouterr().out.startswith(f"{name} ")
+        assert not (tmp_path / f".{name}").exists()  # metadata must not create or inspect an edition home
+        assert main(["connections", "list"]) == 0
+        capsys.readouterr()
         assert stat.S_IMODE((tmp_path / f".{name}").stat().st_mode) == 0o700
         assert auth.edition() is None
     assert not (tmp_path / ".freehand").exists()

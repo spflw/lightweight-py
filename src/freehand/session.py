@@ -145,7 +145,37 @@ MODELS_TTL_S = 24 * 3600
 
 
 def sessions_dir() -> Path:
-    return auth.home() / "sessions"
+    root = auth.home() / "sessions"
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        with contextlib.suppress(FileNotFoundError):
+            private_state.require_private(root, directory=True)
+    return root
+
+
+def _record_text(path: Path) -> str:
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        with os.fdopen(private_state.open_state_fd(path, "read"), encoding="utf-8") as file:
+            return file.read()
+    return path.read_text(encoding="utf-8")
+
+
+def _record_mtime(path: Path) -> float:
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        with os.fdopen(private_state.open_state_fd(path, "read"), "rb") as file:
+            return os.fstat(file.fileno()).st_mtime
+    return path.stat().st_mtime
+
+
+def _new_record(path: Path, text: str) -> None:
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        with os.fdopen(private_state.open_state_fd(path, "create"), "w", encoding="utf-8") as file:
+            file.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")
 
 
 class ModelDiscoveryError(RuntimeError):
@@ -167,7 +197,14 @@ def _read_json_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        if os.name == "nt":
+            from freehand.runtime import private_state
+            private_state.require_private(path, directory=False)
+            with path.open(encoding="utf-8") as file:
+                private_state.require_private_open(path, file.fileno())
+                text = file.read()
+        else:
+            text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -265,8 +302,16 @@ def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
 def _settings_lock() -> Iterator[None]:
     """Serialize config.json / models.json read-modify-write across concurrent CLI and Web processes."""
     home = auth.home()
-    home.mkdir(parents=True, exist_ok=True)
-    with open(home / "config.lock", "a+") as f:
+    path = home / "config.lock"
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        if fcntl is None:
+            raise private_state.PrivateStateError("A local Windows lock is required before writing settings.")
+        file = os.fdopen(private_state.open_state_fd(path, "lock"), "r+b")
+    else:
+        home.mkdir(parents=True, exist_ok=True)
+        file = path.open("a+")
+    with file as f:
         if fcntl:
             fcntl.flock(f, fcntl.LOCK_EX)
         try:
@@ -278,7 +323,11 @@ def _settings_lock() -> Iterator[None]:
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     from freehand.session_switch import atomic_bytes, raw_json
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        private_state.create_private_directory(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     atomic_bytes(path, raw_json(data))
 
 
@@ -720,7 +769,14 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     if cwd is None:
         project = False
         # Outside the session: trashing its conversation must not remove files a branch still works on.
-        cwd = (auth.home() / "workspaces" / sid).resolve()
+        workspace_path = auth.home() / "workspaces" / sid
+        if os.name == "nt":
+            from freehand.runtime import private_state
+            with contextlib.suppress(FileNotFoundError):
+                private_state.require_private(workspace_path.parent, directory=True)
+            cwd = workspace_path
+        else:
+            cwd = workspace_path.resolve()
     clean_overrides = dict(overrides or {})
     if system_prompt is None and "system_prompt" in clean_overrides:
         system_prompt = clean_overrides.pop("system_prompt")
@@ -729,12 +785,23 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     config = new_config(cwd, interactive=interactive, overrides=clean_overrides)
     if discover_model:
         resolve_session_model(config, model_choice)
-    d.mkdir(parents=True)
+    if os.name == "nt":
+        from freehand.runtime import private_state
+        private_state.create_private_directory(d.parent)
+        d.mkdir(mode=0o700)  # new session, never reuse an existing directory
+        private_state.require_private(d, directory=True)
+    else:
+        d.mkdir(parents=True)
     if workspace:
-        cwd.mkdir(parents=True)
+        if os.name == "nt":
+            private_state.create_private_directory(cwd.parent)
+            cwd.mkdir(mode=0o700)
+            private_state.require_private(cwd, directory=True)
+        else:
+            cwd.mkdir(parents=True)
     prompt = compose_prompt(config["harness_mode"], custom_system_prompt=system_prompt,
                             interactive=interactive, web=web)
-    (d / "prompt.md").write_text(prompt, encoding="utf-8")
+    _new_record(d / "prompt.md", prompt)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -742,14 +809,14 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     config.setdefault("project_instructions", trust(trusted_in) is True if project else False)
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
-    (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
+    _new_record(d / "config.json", json.dumps(config, indent=1) + "\n")
     info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive,
             "mode": config["harness_mode"]}
     if worktree and project:
         info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
                                                                  for k in ("branch", "base")})
-    (d / "session.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
+    _new_record(d / "session.json", json.dumps(info, indent=1) + "\n")
     return d
 
 
@@ -760,22 +827,22 @@ def project_path(info: dict[str, Any]) -> str | None:
 
 def info(d: Path) -> dict[str, Any]:
     try:
-        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+        data = json.loads(_record_text(d / "session.json"))
     except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
     try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads(_record_text(d / ".state" / "meta.json"))
     except (FileNotFoundError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
     data["turns"] = meta.get("turn", 0)
-    data["updated"] = (d / ".state" / "meta.json").stat().st_mtime if meta else (d / "session.json").stat().st_mtime
+    data["updated"] = _record_mtime(d / ".state" / "meta.json" if meta else d / "session.json")
     # when the person last sent a message: what lists are ordered by, so a session does not move while it works
     try:
-        records = json.loads((d / "messages.json").read_text(encoding="utf-8"))
+        records = json.loads(_record_text(d / "messages.json"))
         data["asked"] = float(records[-1]["time"]) if records else 0.0
         data["has_messages"] = bool(records)
     except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
@@ -794,8 +861,12 @@ def _transcript_items(d: Path) -> list[dict[str, Any]]:
     recover_if_needed(d)
     for name in ("transcript.json", ".state/transcript.last_good.json"):
         try:
-            data = json.loads((d / name).read_text(encoding="utf-8"))
-        except (ValueError, OSError):
+            data = json.loads(_record_text(d / name))
+        except (ValueError, FileNotFoundError):
+            continue
+        except OSError:
+            if os.name == "nt":
+                raise
             continue
         items = data.get("items") if isinstance(data, dict) else data
         if isinstance(items, list):
@@ -841,32 +912,64 @@ def _matching_edition(path: Path) -> bool:
     return True
 
 
+def _listed_info(path: Path) -> dict[str, Any]:
+    try:
+        return info(path)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # A session containing an unverified indexed record is not a candidate.
+        return {}
+
+
 def all_sessions() -> list[dict[str, Any]]:
     """Every session the person has sent a message in, or that has run a model call; the one they wrote to last
     first."""
     root = sessions_dir()
     if not root.is_dir():
         return []
-    found = [info(d) for d in root.iterdir() if d.is_dir() and not d.is_symlink()
+    found = [_listed_info(d) for d in root.iterdir() if d.is_dir() and not d.is_symlink()
              and (d / "session.json").is_file() and _matching_edition(d)]
     return sorted((s for s in found if s.get("turns") or s.get("has_messages")), key=lambda s: s["asked"],
                   reverse=True)
 
 
+def _require_session_private(d: Path) -> None:
+    from freehand.runtime import private_state
+    private_state.require_private(d, directory=True)
+    with contextlib.suppress(FileNotFoundError):
+        private_state.require_private(d / "session.json", directory=False)
+
+
+def _private_match(d: Path) -> bool:
+    try:
+        _require_session_private(d)
+    except OSError:
+        return False
+    return True
+
+
 def find(prefix: str) -> Path | None:
     root = sessions_dir()
     matches = [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
+    if os.name == "nt":
+        matches = [d for d in matches if _private_match(d)]
     return matches[0] if len(matches) == 1 else None
 
 
 def check_edition(d: Path, requested: str | None = None) -> None:
     """Keep the saved prompt, tools and compaction settings together on resume."""
     from freehand.runtime.tools import normalize_mode
+    if os.name == "nt":
+        try:
+            _require_session_private(d)
+        except OSError:
+            raise ValueError("This session is not an ordinary private Windows directory.") from None
     expected = auth.edition() or requested
     if not expected:
         return
     try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(_record_text(d / "config.json"))
     except (OSError, ValueError):
         cfg = None
     if not isinstance(cfg, dict) or cfg.get("harness_mode", "darkmode") not in ("darkmode", "lightweight"):
@@ -978,7 +1081,7 @@ def _move_to_trash(d: Path) -> Path:
 
 def set_title(d: Path, title: str) -> None:
     path = d / "session.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(_record_text(path))
     data["title"] = title
     _atomic_write_json(path, data)
 
@@ -997,26 +1100,43 @@ def auto_title(d: Path, *, pinned_config: dict[str, Any] | None = None) -> str |
     done when the person named it already, or when the call fails: the first line of their message stays the name.
     A terminal task supplies the binding which answered the first prompt, not one a later model switch installed.
     The model of the session never sees this call, and its tokens are not in the session's cost."""
+    try:
+        return _auto_title(d, pinned_config)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # A title is optional; do not read an unverified state file or reroute.
+        return None
+
+
+def _auto_title(d: Path, pinned_config: dict[str, Any] | None) -> str | None:
     import tempfile
 
     from freehand import export
     from freehand.runtime.agent import Agent
-    if json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if json.loads(_record_text(d / "session.json")).get("title"):
         return None
-    entries = list(export.timeline(d))
+    entries = list(export.timeline(d, pictures=False) if os.name == "nt" else export.timeline(d))
     asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
     said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
     if not asked:
         return None
+    if os.name == "nt" and pinned_config is not None:
+        from freehand.runtime import private_state
+        private_state.require_private(d / "config.json", directory=False)
     cfg = (dict(pinned_config) if pinned_config is not None else
-           json.loads((d / "config.json").read_text(encoding="utf-8")))
-    with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
+           json.loads(_record_text(d / "config.json")))
+    with tempfile.TemporaryDirectory(prefix="freehand-title-", dir=auth.home() if os.name == "nt" else None) as td:
         h = Path(td) / "title"
-        h.mkdir()
+        if os.name == "nt":
+            from freehand.runtime import private_state
+            private_state.create_private_directory(h)
+        else:
+            h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
                     "progress_updates": False})
-        (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
+        _new_record(h / "config.json", json.dumps(cfg))
+        _new_record(h / "prompt.md", TITLE_PROMPT)
         agent = Agent(h)
         agent.log_to_stderr = False
         try:
@@ -1027,7 +1147,7 @@ def auto_title(d: Path, *, pinned_config: dict[str, Any] | None = None) -> str |
         except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
             return None
     title = clean_title(reply)
-    if not title or calls or json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if not title or calls or json.loads(_record_text(d / "session.json")).get("title"):
         return None                                   # named by the person meanwhile: theirs stays
     set_title(d, title)
     return title
@@ -1047,7 +1167,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     meta = s.get("meta") or {}
     cfg: dict[str, Any] = {}
     try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(_record_text(d / "config.json"))
     except (FileNotFoundError, ValueError):
         pass
     out = [f"# {s.get('title') or d.name}", "",
@@ -1085,7 +1205,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"{fence}console"]
             text = ""
             try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
+                text = export._bash_file_text(d, ev.get("output")).split("\n", 1)[-1]
             except (OSError, ValueError):
                 pass
             body = text.rstrip("\n").splitlines()
@@ -1126,10 +1246,10 @@ def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
         if not d.is_dir() or d.is_symlink() or not (d / "session.json").is_file() or not _matching_edition(d):
             continue
         try:
-            config = json.loads((d / "config.json").read_text(encoding="utf-8"))
+            config = json.loads(_record_text(d / "config.json"))
         except (ValueError, OSError):
             continue
-        row = info(d)
+        row = _listed_info(d)
         saved = config.get("workdir") or row.get("cwd") if isinstance(config, dict) else None
         if not isinstance(saved, str) or not Path(saved).is_absolute() or Path(saved).resolve() != cwd:
             continue
@@ -1145,9 +1265,16 @@ def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
 GIT = ("git", "-c", "core.fsmonitor=false")
 
 
+def git_command() -> tuple[str, ...]:
+    if os.name == "nt":
+        from freehand.runtime.win_job import git_executable
+        return (git_executable(), *GIT[1:])
+    return GIT
+
+
 def git_root(cwd: Path) -> Path | None:
     try:
-        out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
+        out = subprocess.run([*git_command(), "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
                              timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None

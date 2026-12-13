@@ -15,7 +15,7 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
-from freehand.runtime import auth
+from freehand.runtime import auth, private_state
 
 MAX_PROVIDERS_BYTES = 4 * 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9_-]{1,72}\Z")
@@ -31,18 +31,25 @@ def read() -> tuple[str | None, dict[str, Any]]:
 
 
 def _source() -> tuple[bytes, bool]:
+    source = path()
     try:
-        fd = os.open(path(), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        if os.name == "nt":
+            private_state.require_private(source, directory=False)
+        fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return b"", True
     with os.fdopen(fd, "rb") as stream:
         metadata = os.fstat(stream.fileno())
+        if os.name == "nt":
+            private_state.require_private_open(source, stream.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_PROVIDERS_BYTES:
             raise ValueError("providers.toml must be a regular file no larger than 4 MiB.")
         raw = stream.read(MAX_PROVIDERS_BYTES + 1)
         if len(raw) > MAX_PROVIDERS_BYTES:
             raise ValueError("providers.toml exceeds the 4 MiB limit.")
-    private = os.name != "posix" or (metadata.st_mode & 0o077 == 0 and metadata.st_uid == os.getuid())
+    private = os.name == "nt" or (
+        os.name == "posix" and metadata.st_mode & 0o077 == 0 and metadata.st_uid == os.getuid()
+    )
     return raw, private
 
 
@@ -148,7 +155,10 @@ def append_named(pid: str, row: dict[str, Any], *, preserve_active: bool = True)
         raise ValueError("Use a profile ID of 1–72 ASCII letters, digits, underscores or dashes.")
     target = path()
     full_id = f"toml-{pid}"
-    with (target.parent / "providers.lock").open("a+") as lock:
+    lock_path = target.parent / "providers.lock"
+    with lock_path.open("a+") as lock:
+        if os.name == "nt":
+            private_state.require_private_open(lock_path, lock.fileno())
         if session.fcntl:
             session.fcntl.flock(lock, session.fcntl.LOCK_EX)
         with session._settings_lock():
@@ -211,7 +221,10 @@ def _append_named_locked(target: Path, pid: str, full_id: str, row: dict[str, An
             # Adding a sole profile must not silently change the current.
             settings["active_connection"] = "current"
             session._atomic_write_json(session.settings_path(), settings)
-        os.replace(pending, target)
+        if os.name == "nt":
+            private_state.durable_replace(Path(pending), target)
+        else:
+            os.replace(pending, target)
     finally:
         Path(pending).unlink(missing_ok=True)
     return full_id

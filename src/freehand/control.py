@@ -188,7 +188,8 @@ def history(d: Path) -> list[dict[str, Any]]:
             if k == "bash" and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = not _tool_failed(r) and ("exit_code" in r or "ok" in r or "failed" in r)
-                output = r["result"] if isinstance(r.get("result"), str) else export.bash_output(e).rstrip("\n")
+                output = (r["result"] if isinstance(r.get("result"), str)
+                          else export.bash_output(e, session_dir=d).rstrip("\n"))
                 entry.update(output=clip(output), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
                                      else f"exit {r['exit_code']} · {took}" if "exit_code" in r else "error"))

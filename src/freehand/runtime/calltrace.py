@@ -26,8 +26,10 @@ Nothing here is shown to the model; the record only grows (resumed sessions cont
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -65,15 +67,45 @@ def mark_cache_points(items: list[Any], points: list[int] | None) -> list[Any]:
     return out
 
 
+def _private_state():
+    if __package__ == "freehand.runtime":
+        from . import private_state
+    else:
+        import private_state    # standalone runtime, like the sibling loader in Agent
+    return private_state
+
+
+def _open_text(path: Path):
+    if os.name == "nt":
+        return os.fdopen(_private_state().open_state_fd(path, "read"), encoding="utf-8")
+    return open(path, encoding="utf-8")
+
+
+def _append_text(path: Path, text: str) -> None:
+    if os.name == "nt":
+        _private_state().append_state_text(path, text)
+    else:
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(text)
+
+
 class Trace:
     def __init__(self, directory: Path) -> None:
         self.dir = Path(directory)
-        self.dir.mkdir(parents=True, exist_ok=True)
         self.blobs, self.requests = self.dir / "blobs.jsonl", self.dir / "requests.jsonl"
+        if os.name == "nt":
+            guard = _private_state()
+            guard.create_private_directory(self.dir)
+            # Refuse known unsafe trace records before a request can copy private context.
+            for path in (self.blobs, self.requests):
+                with contextlib.suppress(FileNotFoundError):
+                    guard.require_private(path, directory=False)
+        else:
+            self.dir.mkdir(parents=True, exist_ok=True)
         self.seen: set[str] = set()
         self.n, self.last = 0, []                       # the last request's number and item hashes
         if self.blobs.exists():
-            with open(self.blobs, encoding="utf-8") as f:
+            with _open_text(self.blobs) as f:
                 for line in f:
                     if line.startswith('{"h":"'):
                         self.seen.add(line[6:70])
@@ -85,8 +117,7 @@ class Trace:
         text = _json(value)
         h = _sha(text)
         if h not in self.seen:
-            with open(self.blobs, "a", encoding="utf-8") as f:
-                f.write(f'{{"h":"{h}","v":{text}}}\n')
+            _append_text(self.blobs, f'{{"h":"{h}","v":{text}}}\n')
             self.seen.add(h)
         return h
 
@@ -125,14 +156,13 @@ class Trace:
                      "after": after})
 
     def _write(self, rec: dict[str, Any]) -> None:
-        with open(self.requests, "a", encoding="utf-8") as f:
-            f.write(_json(rec) + "\n")
+        _append_text(self.requests, _json(rec) + "\n")
 
 
 # ---- reading ---------------------------------------------------------------------------------------------------- #
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
     try:
-        f = open(path, encoding="utf-8")
+        f = _open_text(path)
     except FileNotFoundError:
         return
     with f:

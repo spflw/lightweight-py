@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-from freehand.runtime import filelocks as fcntl
+from freehand.runtime import filelocks as fcntl, private_state
 
 
 FILES = ("transcript.json", ".state/transcript.last_good.json", ".state/meta.json", "config.json")
@@ -44,21 +44,29 @@ def _sync_dir(path: Path) -> None:
 
 def atomic_bytes(path: Path, data: bytes) -> None:
     """Replace bytes via a private sibling, not a possibly interrupted in-place write."""
+    if os.name == "nt":
+        private_state.require_private(path.parent, directory=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as file:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(name, path)
-        _sync_dir(path.parent)
+        if os.name == "nt":
+            private_state.durable_replace(Path(name), path)
+        else:
+            os.replace(name, path)
+            _sync_dir(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
 
 
 def _optional(path: Path) -> bytes | None:
     try:
-        return path.read_bytes()
+        stream = (os.fdopen(private_state.open_state_fd(path, "read"), "rb")
+                  if os.name == "nt" else path.open("rb"))
+        with stream:
+            return stream.read()
     except FileNotFoundError:
         return None
 
@@ -85,8 +93,12 @@ def _object(raw: bytes | None, name: str) -> dict[str, Any]:
 @contextlib.contextmanager
 def session_lock(directory: Path) -> Iterator[None]:
     path = directory / ".state/session.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    if os.name == "nt":
+        private_state.create_private_directory(path.parent)
+        fd = private_state.open_state_fd(path, "lock")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     with os.fdopen(fd, "rb") as file:
         if fcntl is None:
             raise ValueError("A local session lock is required to switch this model.")
@@ -107,6 +119,8 @@ def _archive(directory: Path, tag: str) -> Path:
 def _install(path: Path, data: bytes | None) -> None:
     if data is not None:
         atomic_bytes(path, data)
+    elif os.name == "nt":
+        private_state.durable_unlink(path, missing_ok=True)
     else:
         path.unlink(missing_ok=True)
         _sync_dir(path.parent)
@@ -114,8 +128,11 @@ def _install(path: Path, data: bytes | None) -> None:
 
 def _remove_marker(directory: Path) -> None:
     marker = directory / STATE
-    marker.unlink()
-    _sync_dir(marker.parent)
+    if os.name == "nt":
+        private_state.durable_unlink(marker)
+    else:
+        marker.unlink()
+        _sync_dir(marker.parent)
 
 
 def recover(directory: Path) -> None:
@@ -159,13 +176,17 @@ def _stage(directory: Path, before: Snapshot, after: Snapshot) -> None:
         raise ValueError("The chat changed during model selection. Reopen /models.")
     tag = uuid.uuid4().hex[:24]
     archive = _archive(directory, tag)
-    archive.parent.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "nt":
+        private_state.create_private_directory(archive.parent)
+    else:
+        archive.parent.mkdir(mode=0o700, exist_ok=True)
     archive.mkdir(mode=0o700)
     for name, data in zip(FILES, before):
         if data is not None:
             atomic_bytes(archive / Path(name).name, data)
-    _sync_dir(archive)
-    _sync_dir(archive.parent)
+    if os.name != "nt":
+        _sync_dir(archive)
+        _sync_dir(archive.parent)
     atomic_bytes(directory / STATE, raw_json({
         "archive": tag, "before": _fingerprints(before), "after": _fingerprints(after),
     }))

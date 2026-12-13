@@ -30,8 +30,9 @@ uv sync --locked --extra dev
 uv run --no-sync pytest -q tests/test_fork_release_safety.py tests/test_windows_cli_guard.py tests/test_filelocks.py
 ```
 
-The test fixtures use temporary homes and mock providers. Native Windows model and tool execution is not enabled
-in this source export. The manual [Windows x64 gate](WINDOWS.md) documents what must pass before packaging an executable.
+The test fixtures use temporary homes and mock providers. The [native Windows x64 source preview](WINDOWS.md)
+targets AMD64/x64 Windows with x64 CPython 3.13+, Git for Windows, private local state, and a real console.
+This is a source-only preview: the Windows workflow tests source and does not upload an installer.
 The Linux app under WSL2 is not a native Windows build.
 
 ## Attribution

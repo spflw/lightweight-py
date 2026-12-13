@@ -32,7 +32,6 @@ import os
 import random
 import re
 import shutil
-import signal
 import socket
 import ssl
 import subprocess
@@ -49,7 +48,8 @@ from typing import Any, Callable, Iterator
 
 try:
     from . import filelocks as fcntl
-except ImportError:  # standalone runtime
+except ImportError:  # standalone runtime, also when loaded from an absolute filename
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import filelocks as fcntl
 
 try:                                   # imported as freehand.runtime.agent
@@ -355,11 +355,17 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def read_json(path: Path, default: Any) -> Any:
+def _private_state():
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
+        from . import private_state
+    except ImportError:
+        import private_state
+    return private_state
+
+
+def read_json(path: Path, default: Any) -> Any:
+    raw = optional_bytes(path)
+    return default if raw is None else json.loads(raw.decode("utf-8"))
 
 
 class TranscriptConflict(RuntimeError):
@@ -372,13 +378,20 @@ class SpendLimit(RuntimeError):
 
 def optional_bytes(path: Path) -> bytes | None:
     try:
-        return path.read_bytes()
+        if os.name != "nt":
+            return path.read_bytes()
+        guard = _private_state()
+        with os.fdopen(guard.open_state_fd(path, "read"), "rb") as file:
+            return file.read()
     except FileNotFoundError:
         return None
 
 
 def write_bytes(path: Path, raw: bytes, *, check_sha: str | None = None) -> None:
     # Unique, private temp file: even a crash/competing process can't truncate last_good.
+    guard = _private_state() if os.name == "nt" else None
+    if guard:
+        guard.require_private(path.parent, directory=True)
     fd, name = tempfile.mkstemp(prefix=".freehand-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -389,7 +402,10 @@ def write_bytes(path: Path, raw: bytes, *, check_sha: str | None = None) -> None
             current = optional_bytes(path)
             if current is None or sha(current) != check_sha:
                 raise TranscriptConflict("The transcript changed while saving. The newer file was left intact.")
-        os.replace(name, path)
+        if guard:
+            guard.durable_replace(Path(name), path)
+        else:
+            os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -783,8 +799,12 @@ class Agent:
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
         self.out_dir = self.log_dir / "outputs"
+        guard = _private_state() if os.name == "nt" else None
         for d in (self.log_dir, self.state_dir, self.out_dir):
-            d.mkdir(parents=True, exist_ok=True)
+            if guard:
+                guard.create_private_directory(d)
+            else:
+                d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
@@ -811,7 +831,7 @@ class Agent:
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._proc: Any = None    # the running bash command, so cancel() can kill it
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -848,8 +868,12 @@ class Agent:
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {msg}"
-        with open(self.log_dir / "harness.log", "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        path = self.log_dir / "harness.log"
+        if os.name == "nt":
+            _private_state().append_state_text(path, line + "\n")
+        else:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
         if self.log_to_stderr:
             print(line, file=sys.stderr, flush=True)
         self.observe("log", message=msg)
@@ -883,8 +907,8 @@ class Agent:
             proc, resp, abort = self._proc, self._resp, self._abort
         if proc is not None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+                _capture.stop_tree(proc)
+            except OSError:
                 pass
         if abort is not None:
             try:
@@ -967,8 +991,13 @@ class Agent:
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        path = self.log_dir / "journal.jsonl"
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        if os.name == "nt":
+            _private_state().append_state_text(path, line)
+        else:
+            with path.open("a", encoding="utf-8") as file:
+                file.write(line)
 
     def _recover_switch(self) -> None:
         # Standalone benchmark sessions intentionally do not import the host app.
@@ -982,9 +1011,8 @@ class Agent:
     def load_config(self) -> None:
         self._recover_switch()
         p = self.h / "config.json"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
+        raw = optional_bytes(p)
+        if raw is None:
             raw = write_json(p, DEFAULT_CONFIG)
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -1008,11 +1036,10 @@ class Agent:
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
+        raw = optional_bytes(p)
+        if raw is None:
             raw = b"You are a coding agent.\n"
-            p.write_bytes(raw)
+            write_bytes(p, raw)
         # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
@@ -1083,9 +1110,8 @@ class Agent:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
         results, when the edit happened mid-turn through bash) are kept after the edited items."""
         p = self.h / "transcript.json"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
+        raw = optional_bytes(p)
+        if raw is None:
             if self.transcript_sha:
                 raise TranscriptConflict("The active transcript was removed. It was not overwritten.")
             return
@@ -1189,7 +1215,10 @@ class Agent:
         except (ValueError, UnicodeDecodeError):
             if raw is None:
                 raise
-            self.items = transcript_items(good.read_bytes())
+            backup = optional_bytes(good)
+            if backup is None:
+                raise FileNotFoundError(good)
+            self.items = transcript_items(backup)
             self.transcript_sha = sha(raw)
             self.edited_pending = False
             archive = self.state_dir / f"transcript.unreadable-{self.transcript_sha}.json"
@@ -1369,6 +1398,8 @@ class Agent:
         return f"{host} answered HTTP {status}: {detail}"
 
     def call_model(self) -> dict[str, Any]:
+        if os.name == "nt" and self.provider.name == _providers.COPILOT:
+            raise ModelError(0, "The Copilot bridge is not enabled in the native Windows build. Use WSL2 for Copilot.")
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1682,15 +1713,42 @@ class Agent:
         self._check_cancel()  # A cancel while a policy hook was running must not launch its command.
         Path(cwd).mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            shell = (_capture.win_backend().bash_executable() if os.name == "nt" else
+                     shutil.which("bash") or shutil.which("sh") or "bash")
+        except OSError as exc:
+            return _tools.ToolResult(f"bash: {exc}; the command was not run", ok=False)
+        if os.name == "nt" and not any(k.casefold() == "systemroot" for k in env):
+            # Required for Windows executables even with a filtered environment. No credentials are added.
+            if "SystemRoot" in os.environ:
+                env["SystemRoot"] = os.environ["SystemRoot"]
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        if os.name == "nt":
+            guard = _private_state()
+            guard.require_private(outfile.parent, directory=True)
+            try:
+                guard.require_private(outfile, directory=False)
+            except FileNotFoundError:
+                pass
+        else:
+            guard = None
+            flags |= os.O_TRUNC
         with os.fdopen(os.open(outfile, flags, 0o600), "wb") as stream:
+            if guard:
+                guard.require_private_open(outfile, stream.fileno())
+                stream.truncate()
             stream.write(f"$ {cmd}\n".encode())
             stream.flush()
             log = _capture.Log(stream)
-            proc = subprocess.Popen([shell, "-lc", cmd], cwd=cwd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                    start_new_session=True, env=env)
+            try:
+                if os.name == "nt":
+                    proc = _capture.win_backend().spawn([shell, "--noprofile", "--norc", "-p", "-c", cmd], cwd=cwd, env=env)
+                else:
+                    proc = subprocess.Popen([shell, "-lc", cmd], cwd=cwd, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                            start_new_session=True, env=env)
+            except OSError as exc:
+                return _tools.ToolResult(f"bash: {exc}; the command was not run", ok=False)
             with self._cancel_lock:
                 self._proc = proc
             try:
@@ -1722,11 +1780,20 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
+        guard = _private_state() if os.name == "nt" else None
         if fcntl is None:
+            if guard:
+                raise guard.PrivateStateError("A local Windows lock is required before writing a session.")
             yield
             return
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.state_dir / "session.lock", "a+") as f:
+        path = self.state_dir / "session.lock"
+        if guard:
+            guard.create_private_directory(self.state_dir)
+            file = os.fdopen(guard.open_state_fd(path, "lock"), "r+b")
+        else:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            file = path.open("a+")
+        with file as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -1761,7 +1828,12 @@ class Agent:
             status, summary = "error", str(exc)
         self.meta["status"] = status
         self.meta["finish_summary"] = summary
-        (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
+        result = self.log_dir / "result.md"
+        text = f"# {status}\n\n{summary}\n"
+        if os.name == "nt":
+            write_bytes(result, text.encode("utf-8"))
+        else:
+            result.write_text(text, encoding="utf-8")
         self.journal("finish", status=status, summary=summary[:2000])
         self.save_meta()
         cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
@@ -1921,9 +1993,10 @@ class Agent:
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                last_good = self.state_dir / "transcript.last_good.json"
-                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                approved = (optional_bytes(self.state_dir / "transcript.last_good.json")
+                            if self.edited_pending and exc.rejects_transcript_edit() else None)
+                if approved is not None:
+                    self.items = transcript_items(approved)
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
@@ -2091,7 +2164,11 @@ def main() -> int:
                 agent.save_meta()
             except Exception:  # noqa: BLE001
                 pass
-        (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
+        error_path = agent.state_dir / "last_error.txt"
+        if os.name == "nt":
+            write_bytes(error_path, tb.encode("utf-8"))
+        else:
+            error_path.write_text(tb, encoding="utf-8")
         return 1
 
 

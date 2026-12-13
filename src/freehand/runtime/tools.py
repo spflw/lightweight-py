@@ -398,19 +398,29 @@ def _version(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _windows_files():
+    try:
+        from . import windows_files
+    except ImportError:
+        import windows_files
+    return windows_files
+
+
 @contextlib.contextmanager
 def _existing_file(path: Path, observed: os.stat_result) -> Iterator[Any]:
-    if not stat.S_ISREG(observed.st_mode):
+    win = _windows_files() if os.name == "nt" else None
+    if not stat.S_ISREG(observed.st_mode) or (win and not win.regular(observed)):
         raise ValueError("not a regular file; no changes made")
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "r+b") as f:
+    with os.fdopen(win.open_existing(path) if win else os.open(path, flags), "r+b") as f:
         if fcntl is not None:
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("busy; read it again before retrying") from exc
         try:
-            if _version(os.fstat(f.fileno())) != _version(observed):
+            info = os.fstat(f.fileno())
+            if (win and not win.regular(info)) or _version(info) != _version(observed):
                 raise ValueError("changed; read it again before retrying")
             yield f
         finally:
@@ -445,7 +455,10 @@ def _replace(path: Path, expected: os.stat_result, content: bytes) -> None:
             unchanged = False
         if not unchanged:
             raise ValueError("changed before writing; no changes made. Read it again before retrying")
-        os.replace(staged, path)
+        if os.name == "nt":
+            _windows_files().replace_existing(staged, path)
+        else:
+            os.replace(staged, path)
 
 
 def _mutation_result(agent: Any, t0: float, name: str, path: str, text: str, *, ok: bool,
@@ -649,8 +662,12 @@ def _grep_with_rg(agent: Any, rg: str, pattern: str, target: Path, wd: Path,
     cmd.extend(["--", pattern, str(target)])
     log = capture.Log(keep=512 * 1024)
     try:
-        proc = subprocess.Popen(cmd, cwd=wd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+        if os.name == "nt":
+            proc = capture.win_backend().spawn([str(Path(cmd[0]).resolve(strict=True)), *cmd[1:]], cwd=wd,
+                                              stderr=subprocess.DEVNULL)
+        else:
+            proc = subprocess.Popen(cmd, cwd=wd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
         rc, timed_out = capture.collect(proc, log, 30, agent._check_cancel)
     except OSError:
         return None
@@ -752,7 +769,7 @@ def run_grep(agent: Any, args: dict[str, Any]) -> str:
         agent.journal("tool_result", tool="grep", path=rel, pattern=pattern, ok=False, error=msg,
                       duration_s=round(time.time() - t0, 2))
         return ToolResult(msg, ok=False)
-    rg = shutil.which("rg")
+    rg = shutil.which("rg") if os.name != "nt" else None  # native Windows search never starts a workspace rg.exe
     out: list[str]
     truncated = False
     rg_res = (_grep_with_rg(agent, rg, pattern, target, wd, glob_pat, ignore_case, context_lines, max_results)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import textwrap
 import threading
 import time
@@ -563,11 +564,36 @@ class LogControl(UIControl):
         return False
 
 
-def copy_to_clipboard(text: str, output: Any) -> None:
-    """pbcopy, xclip or wl-copy when there is one; otherwise OSC 52, which asks the terminal itself (also over ssh)."""
+def restore_shell_screen(output: Any) -> None:
+    """Use the native output backend: Win32 output may not process raw VT bytes."""
+    output.quit_alternate_screen()
+    output.enable_autowrap()
+    output.show_cursor()
+    output.reset_attributes()
+    output.flush()
+
+
+def enter_app_screen(output: Any) -> None:
+    output.enter_alternate_screen()
+    output.erase_screen()
+    output.cursor_goto(0, 0)
+    output.flush()
+
+
+def copy_to_clipboard(text: str, output: Any) -> bool | None:
+    """Use the native Windows clipboard, or the usual terminal clipboard on Unix."""
     import base64
     import shutil
     import subprocess
+    if sys.platform == "win32":
+        from freehand.runtime.win_job import system_directory
+        try:
+            clip = system_directory() / "clip.exe"
+            subprocess.run([str(clip)], input=text.encode("utf-16"), timeout=2, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
     for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
             try:
@@ -594,11 +620,44 @@ class ShellMark(Processor):
                               display_to_source=lambda i: min(i, n) if i <= n else i - 1)
 
 
+def windows_editor_argv(path: str) -> list[str]:
+    """Preserve Windows command-line quoting (backslashes and paths containing spaces)."""
+    import ctypes
+    from pathlib import Path
+
+    from freehand.runtime.win_job import system_directory
+    raw = (os.environ.get("VISUAL") or os.environ.get("EDITOR") or "").strip()
+    if not raw or raw.casefold() in ("notepad", "notepad.exe"):
+        return [str(system_directory() / "notepad.exe"), path]
+    raw = os.path.expandvars(raw)
+    if Path(raw).is_absolute() and Path(raw).is_file():
+        return [raw, path]
+    api = ctypes.WinDLL("shell32", use_last_error=True)
+    parse = api.CommandLineToArgvW
+    parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    argc = ctypes.c_int()
+    result = parse(raw, ctypes.byref(argc))
+    if not result:
+        raise OSError("Could not parse the Windows editor command. Check VISUAL or EDITOR.")
+    try:
+        argv = [result[i] for i in range(argc.value)]
+        if not argv or not Path(argv[0]).is_absolute():
+            raise OSError("Set VISUAL or EDITOR to an absolute editor executable path on Windows.")
+        return argv + [path]
+    finally:
+        free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+        free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_void_p
+        free(result)
+
+
 def editor_command(path: str, text: str) -> list[str]:
     """$VISUAL or $EDITOR (else nano or vi) on *path*, told to put the cursor at the end of *text* where its
     command line takes a place to start at: going on from where the input left off."""
     import shlex
     import shutil
+    if sys.platform == "win32":
+        return windows_editor_argv(path)
     raw = os.environ.get("VISUAL") or os.environ.get("EDITOR") or ("nano" if shutil.which("nano") else "vi")
     argv = shlex.split(raw) or ["vi"]
     lines = text.split("\n")
@@ -773,8 +832,10 @@ class InputArea:
             hold_screen(self.app)
 
             def copied(text: str) -> None:
-                copy_to_clipboard(text, self.app.output)
-                self.flash(f"Copied {len(text)} characters", 2.0)
+                if copy_to_clipboard(text, self.app.output) is False:
+                    self.flash("Could not access the Windows clipboard", 2.0)
+                else:
+                    self.flash(f"Copied {len(text)} characters", 2.0)
             log.on_copy = copied
         self.app.ttimeoutlen = 0.1            # a lone Esc acts at once; Esc then Enter still adds a line
         self.app.timeoutlen = 0.15            # (Esc is also the start of Esc-Enter: wait for that only briefly)
@@ -851,7 +912,12 @@ class InputArea:
         fd, path = tempfile.mkstemp(prefix="freehand-", suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        argv = editor_command(path, text)
+        try:
+            argv = editor_command(path, text)
+        except (OSError, ValueError) as exc:
+            os.unlink(path)
+            self.flash(str(exc), 4.0)
+            return
         out = self.app.output
 
         def run() -> int | None:
@@ -861,8 +927,11 @@ class InputArea:
                 return None
             finally:
                 if self.log is not None:
-                    out.write_raw("\x1b[?1049h\x1b[2J")   # back to the full screen, whichever screen the editor left
-                    out.flush()
+                    if sys.platform == "win32":
+                        enter_app_screen(out)
+                    else:
+                        out.write_raw("\x1b[?1049h\x1b[2J")
+                        out.flush()
 
         async def edit() -> None:
             try:

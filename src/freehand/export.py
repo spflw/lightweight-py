@@ -10,6 +10,7 @@ import base64
 import html
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -23,7 +24,12 @@ MAX_OUTPUT_LINES = 400
 
 def journal(d: Path) -> Iterator[dict[str, Any]]:
     try:
-        stream = (d / "log" / "journal.jsonl").open(encoding="utf-8")
+        path = d / "log" / "journal.jsonl"
+        if os.name == "nt":
+            from freehand.runtime import private_state
+            stream = os.fdopen(private_state.open_state_fd(path, "read"), encoding="utf-8")
+        else:
+            stream = path.open(encoding="utf-8")
     except FileNotFoundError:
         return
     with stream:
@@ -72,7 +78,7 @@ OLD_TEXT_CUT = 4000                                    # before 0.1 the journal 
 def _known_calls(d: Path) -> dict[str, Any]:
     """Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to restore them."""
     try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+        data = json.loads(session._record_text(d / "transcript.json"))
     except (OSError, ValueError):
         return {}
     out: dict[str, Any] = {}
@@ -151,15 +157,15 @@ def replayed_journal(d: Path, *, pictures: bool = False) -> Iterator[dict[str, A
     yield from entries
 
 
-def timeline(d: Path) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, *, pictures: bool = True) -> Iterator[dict[str, Any]]:
     """Visible conversation activities, in order, excluding rewound turns."""
-    return _timeline(d)
+    return _timeline(d, pictures=pictures)
 
 
-def _timeline(d: Path) -> Iterator[dict[str, Any]]:
+def _timeline(d: Path, *, pictures: bool = True) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
     known = _known_calls(d)
-    for ev in replayed_journal(d, pictures=True):
+    for ev in replayed_journal(d, pictures=pictures):
         kind = ev.get("kind")
         if kind in ("user", "interrupt", "assistant") and pending:   # a tool call that never got a result
             pending["stopped"] = kind == "interrupt"
@@ -170,9 +176,10 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             if ev.get("context_only"):
                 yield {"kind": "shared", "text": text}
             else:
+                names = ev.get("picture_names", []) if pictures else []
                 yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")),
-                       "images": len(ev["picture_names"]) if type(ev.get("images")) is not int else ev["images"],
-                       "picture_names": ev["picture_names"], "image_hashes": ev.get("image_hashes"),
+                       "images": len(names) if type(ev.get("images")) is not int else ev["images"],
+                       "picture_names": names, "image_hashes": ev.get("image_hashes"),
                        "ts": ev.get("ts")}
         elif kind == "assistant":
             text = str(ev.get("text", ""))
@@ -218,11 +225,25 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
         yield pending
 
 
-def bash_output(entry: dict[str, Any]) -> str:
+def _bash_file_text(session_dir: Path | None, output: Any) -> str:
+    path = Path(str(output))
+    if os.name == "nt":
+        # A journal path is data, not permission to read any private file.
+        # Windows must get the actual session path from its caller, not from
+        # the journal itself. Keep POSIX legacy output resolution unchanged.
+        if session_dir is None or not path.is_absolute() or path.parent != session_dir / "log" / "outputs":
+            return ""
+        from freehand.runtime import private_state
+        with os.fdopen(private_state.open_state_fd(path, "read"), encoding="utf-8", errors="replace") as file:
+            return file.read()
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def bash_output(entry: dict[str, Any], *, session_dir: Path | None = None) -> str:
     """The command's full output from its output file, without the "$ command" line the file starts with."""
     result = entry.get("result") or {}
     try:
-        text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
+        text = _bash_file_text(session_dir, result.get("output"))
     except (OSError, ValueError):
         return ""
     command = entry["args"].get("command")
@@ -334,7 +355,7 @@ def export_html(d: Path) -> str:
     s = session.info(d)
     meta = s.get("meta") or {}
     try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(session._record_text(d / "config.json"))
     except (OSError, ValueError):
         cfg = {}
     title = s.get("title") or d.name
@@ -363,7 +384,7 @@ def export_html(d: Path) -> str:
             ok = r.get("exit_code") == 0 and not r.get("killed")
             side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
-            lines = bash_output(e).rstrip("\n").splitlines()
+            lines = bash_output(e, session_dir=d).rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
