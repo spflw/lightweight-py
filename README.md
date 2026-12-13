@@ -12,11 +12,11 @@ Apple Silicon (macOS 11+) or x86_64 Linux (glibc 2.17+). To install, you need
 curl and Python 3.9+; the installed CLI does not need system Python.
 
 ```sh
-curl -q -fsS --proto '=https' --tlsv1.2 'https://raw.githubusercontent.com/spflw/lightweight-py/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh' | sh
+curl -fsSL https://raw.githubusercontent.com/spflw/lightweight-py/main/install.sh | sh
 ```
 
-This runs the [pinned installer](https://github.com/spflw/lightweight-py/blob/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh) directly. A saved copy can be verified
-against SHA-256 `9a2136e20997044da885101286c934ffb73319fc15a36d03a190b946b1b817f0` and used to uninstall.
+The command follows `main`. For manual verification, use the
+[pinned installer](https://github.com/spflw/lightweight-py/blob/aff914ffb7f1dde36d0b5d66a78a1a4d0ed87dbe/install.sh) (SHA-256: `9a2136e20997044da885101286c934ffb73319fc15a36d03a190b946b1b817f0`).
 
 Rerun the same command to update lightweight-py. It installs the latest stable standalone
 executable and its verified license/notices without changing other tools, shell settings,
